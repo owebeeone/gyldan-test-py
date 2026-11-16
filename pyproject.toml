@@ -1,0 +1,23 @@
+[build-system]
+requires = ["hatchling>=1.26"]
+build-backend = "hatchling.build"
+
+[project]
+name = "gyldan-test-py"
+version = "0.1.0"
+description = "Readable in-memory reference implementation of the Gyldan Python model"
+requires-python = ">=3.12"
+readme = "README.md"
+dependencies = ["gyldan-core-py>=0.1.0,<0.2"]
+
+[project.optional-dependencies]
+test = ["pytest>=8"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/gyldan_testing"]
+
+[tool.uv.sources]
+gyldan-core-py = { path = "../gyldan-core-py", editable = true }
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

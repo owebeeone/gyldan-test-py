@@ -1,7 +1,9 @@
 # gyldan-test-py design
 
-Status: 16 November 2026. First-build implementation design. This document
-does not claim that code, packages or runtime tests already exist.
+Status: 17 November 2026. A first implementation and tests now exist; see
+[implementation notes](IMPLEMENTATION.md). This design describes the full
+first-build target, including explicitly named provider decisions that remain
+open; it does not claim every acceptance row is complete.
 
 ## Responsibility and boundary
 
@@ -24,7 +26,7 @@ An implementation agent may add this repository's Python package, tests,
 packaging and documentation when implementation is authorized. It owns no
 native interfaces, engine algorithms, generated classes, YIDL templates,
 filesystem abstraction or persistence. C++/engine documents are semantic
-references, not dependencies. This task changes documentation only.
+references, not dependencies. Runtime code remains inside this boundary.
 
 Keep exactly one history representation and one implementation. Do not add
 dictionary and tree backends, copy native data structures into Python, or
@@ -80,8 +82,8 @@ The following public behavior is part of the reference, not native emulation:
 - Storage/handle/instance/builder objects implement the shared interfaces.
 - Values, keys, conditions and exceptions are the actual core-py types, not
   lookalike classes declared here.
-- Normalize a built-in alias and its canonical UUID to the same logical
-  identity before lookup, equality or hashing. Domain text accepts Unicode
+- Use core-py's canonical built-in UUIDs without introducing identity aliases,
+  as its requirements and design specify. Domain text accepts Unicode
   scalar values only; reject unpaired surrogates before it could disagree with
   native UTF-8 validation. Text is otherwise unnormalized, including embedded NUL.
 - ID source output is canonical UUID text, apart from core-py's reserved
