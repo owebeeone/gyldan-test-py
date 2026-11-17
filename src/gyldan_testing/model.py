@@ -75,6 +75,37 @@ class _Instance(ConceptInstance):
             for name, definition in _definitions(view, self._identity, tx).items()
         }
 
+    def get_own_property_definitions(self):
+        view, tx = self._handle._read()
+        return {
+            name: _Instance(self._handle, definition.identity, P)
+            for name, definition in _own_definitions(view, self._identity, tx).items()
+        }
+
+    def get_property_keys(self, property_name):
+        from gyldan_core import QueryKey
+        from gyldan_core.values import _text
+
+        from .schema import _entries
+
+        _text(property_name)
+        view, tx = self._handle._read()
+        if _identity(view, self._identity, tx) is _ABSENT:
+            raise NotThere("instance")
+        return tuple(
+            sorted(
+                QueryKey(key)
+                for key, _ in _entries(view, self._identity, property_name, tx)
+            )
+        )
+
+    def remove_keyed_property(self, property_name, key):
+        from gyldan_core.values import _key
+
+        if _key(key)[0] == 0:
+            raise NotAcceptable("no_entry_key")
+        self._handle._remove(self._identity, property_name, key)
+
     def get_property_definition(self, property_name):
         _text(property_name)
         definitions = self.get_property_definitions()
@@ -149,6 +180,10 @@ class _Instance(ConceptInstance):
         return self.get_keyed_property(property_name, None)
 
     def get_keyed_property(self, property_name, property_instance_id):
+        from gyldan_core import QueryKey
+
+        if isinstance(property_instance_id, QueryKey):
+            property_instance_id = property_instance_id.value
         slot = _slot(self._identity, property_name, property_instance_id)
         view, tx = self._handle._read()
         concept = _identity(view, self._identity, tx)

@@ -1,5 +1,9 @@
 # First-version validation
 
+The expanded object-layer qualification is recorded in
+[gyldan-python validation](../../gyldan-python/dev-docs/VALIDATION.md).
+The results below retain the original foundation-run scope.
+
 Validated 17 November 2026 against the installed Core Py and Test Py wheels.
 
 | Environment | GCI configurations | Result |

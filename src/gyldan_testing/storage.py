@@ -63,6 +63,20 @@ class MemoryStorage(StorageIf):
                     handle._finish(handle._tx, TransactionOutcome(Status.NOT_COMMITTED))
         session.closed = True
 
+    def database_identity(self):
+        self._check()
+        return self._session.owner.identity
+
+    def close(self):
+        if self._session.pid != os.getpid():
+            raise NotAllowed("forked")
+        self._close()
+
+    def is_closed(self):
+        if self._session.pid != os.getpid():
+            raise NotAllowed("forked")
+        return self._session.closed
+
     def __del__(self):
         if hasattr(self, "_session"):
             self._close()
@@ -133,6 +147,7 @@ class _Handle(Handle):
         self._unit = unit
         self._fixed = fixed
         self._tx = None
+        self._snapshot_tx = None
 
     def _check(self, *, mutable=False):
         self._storage._check(mutable=mutable)
@@ -144,6 +159,8 @@ class _Handle(Handle):
         with self._storage._session.owner.lock:
             if self._tx is not None:
                 return self._tx.base, self._tx
+            if self._snapshot_tx is not None:
+                return self._fixed, self._snapshot_tx
             return self._fixed if self._fixed is not None else _capture(
                 self._unit
             ), None
@@ -197,9 +214,9 @@ class _Handle(Handle):
             _validate_topology(tx.base, candidate)
         self._tx = candidate
 
-    def _remove(self, identity, name):
+    def _remove(self, identity, name, key=None):
         tx = self._writing()
-        slot = _slot(identity, name)
+        slot = _slot(identity, name, key)
         if _identity(tx.base, identity, tx) is _ABSENT:
             raise NotThere("instance")
         if _raw(tx.base, slot, tx) is _ABSENT:
@@ -215,6 +232,72 @@ class _Handle(Handle):
     def get_version(self):
         view, _ = self._read()
         return _version(view)
+
+    def database_identity(self):
+        self._check()
+        return self._storage.database_identity()
+
+    def in_transaction(self):
+        self._check()
+        return self._tx is not None and not self._storage._session.stale
+
+    def is_fixed(self):
+        self._check()
+        return self._fixed is not None
+
+    def is_closed(self):
+        return self._storage.is_closed() or self._unit.closed
+
+    def concept_is_a(self, concept_id, ancestor_id):
+        from .schema import _is_a, _require_concept
+
+        view, tx = self._read()
+        _require_concept(view, concept_id, tx)
+        _require_concept(view, ancestor_id, tx)
+        return _is_a(view, concept_id, ancestor_id, tx)
+
+    def snapshot(self, *, committed=False):
+        self._storage._check(mutable=True)
+        view, tx = self._read()
+        result = _Handle(self._storage, self._unit, view)
+        result._snapshot_tx = None if committed else tx
+        return result
+
+    def describe_instance(self, instance_id):
+        from .reading import _describe
+
+        view, tx = self._read()
+        return _describe(view, tx, instance_id)
+
+    def schema(self, concept_id):
+        from .queries import _descriptors
+        from .schema import _require_concept
+
+        view, _ = self._read()
+        _require_concept(view, concept_id)
+        return _descriptors(view, (concept_id,))
+
+    def reading(
+        self,
+        instance_id,
+        property_name,
+        key=None,
+        *,
+        cached=None,
+        entries=False,
+        committed=False,
+    ):
+        from .reading import _reading
+
+        return _reading(
+            self,
+            instance_id,
+            property_name,
+            key,
+            cached=cached,
+            entries=entries,
+            committed=committed,
+        )
 
     def get_instance(self, instance_id):
         from .model import _Instance

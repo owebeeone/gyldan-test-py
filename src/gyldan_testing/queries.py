@@ -24,7 +24,7 @@ from gyldan_core import (
 from gyldan_core import (
     TestKind as TK,
 )
-from gyldan_core.conditions import _family
+from gyldan_core.query import _family
 from gyldan_core.values import _uuid
 
 from .model import _Instance

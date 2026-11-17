@@ -5,6 +5,13 @@ Status: 17 November 2026. A first implementation and tests now exist; see
 first-build target, including explicitly named provider decisions that remain
 open; it does not claim every acceptance row is complete.
 
+## Current public API
+
+The object layer now uses the implemented Core Py PYC-43/PYC-44 calls, documented
+in [the API addendum](../../gyldan-core-py/dev-docs/OBJECT_LAYER_API.md). The older
+proposed spelling/provider-handshake remarks below are superseded for those
+calls. The catalogue and native provider work remain deferred.
+
 ## Responsibility and boundary
 
 This repository supplies one readable database implementation in ordinary

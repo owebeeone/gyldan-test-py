@@ -1,0 +1,112 @@
+"""Combined view/value/default/schema reads for object facades."""
+
+from types import MappingProxyType
+
+from gyldan_core import (
+    NotAcceptable,
+    NotThere,
+    PropertyReading,
+    PropertyType,
+    QueryKey,
+    QueryMetadata,
+    QueryView,
+)
+
+from .queries import _descriptors
+from .schema import _definitions, _entries, _slot
+from .state import _ABSENT, _identity, _raw, _version
+
+
+def _token(view, tx):
+    return QueryView(
+        _version(view),
+        None if tx is None else tx.identity,
+        0 if tx is None else tx.revision,
+    )
+
+
+def _describe(view, tx, identity, graph=None):
+    actual = _identity(view, identity, tx)
+    if actual is _ABSENT:
+        raise NotThere("instance")
+    if graph is None:
+        graph = _descriptors(view, (actual,))
+    return QueryMetadata(
+        identity, actual, _token(view, tx), _version(view), graph, actual in graph
+    )
+
+
+def _reading(handle, identity, name, key, *, cached, entries, committed):
+    if type(entries) is not bool or type(committed) is not bool:
+        raise NotAcceptable("invalid_read_options")
+    selector = _slot(identity, name, key)
+    view, tx = handle._read()
+    if committed:
+        tx = None
+    token = _token(view, tx)
+    scope = handle._storage._session.owner.identity
+    if isinstance(cached, PropertyReading) and (
+        cached.database_identity is scope
+        and cached.instance_id == identity
+        and cached.property_name == name
+        and cached.key == QueryKey(key)
+        and cached.view == token
+        and (cached.entries is not None) == entries
+    ):
+        return cached
+    actual = _identity(view, identity, tx)
+    if actual is _ABSENT:
+        raise NotThere("instance")
+    definition = _definitions(view, actual, tx).get(name)
+    if definition is None:
+        raise NotAcceptable("undefined_property")
+    value = _raw(view, selector, tx)
+    value = None if value is _ABSENT else value
+    pairs = (
+        tuple(
+            sorted(
+                ((QueryKey(k), v) for k, v in _entries(view, identity, name, tx)),
+                key=lambda pair: pair[0],
+            )
+        )
+        if entries
+        else None
+    )
+    scalar = value if value is not None else definition.default
+    references = {}
+    roots = [actual]
+    for k, v in pairs or ():
+        if v.property_type is PropertyType.CONCEPT_INSTANCE and v.value is not None:
+            target = _identity(view, v.value, tx)
+            if target is _ABSENT:
+                raise NotThere("reference")
+            roots.append(target)
+            references[k] = v.value
+    reference = None
+    if (
+        scalar is not None
+        and scalar.property_type is PropertyType.CONCEPT_INSTANCE
+        and scalar.value is not None
+    ):
+        target = _identity(view, scalar.value, tx)
+        if target is _ABSENT:
+            raise NotThere("reference")
+        roots.append(target)
+        reference = scalar.value
+    graph = _descriptors(view, roots)
+    metadata = _describe(view, tx, identity, graph)
+    return PropertyReading(
+        scope,
+        identity,
+        name,
+        QueryKey(key),
+        value,
+        definition,
+        token,
+        metadata,
+        None if reference is None else _describe(view, tx, reference, graph),
+        pairs,
+        MappingProxyType(
+            {k: _describe(view, tx, v, graph) for k, v in references.items()}
+        ),
+    )

@@ -5,6 +5,17 @@ only `MemoryStorage`. Runtime dependencies are `gyldan-core-py` and the Python
 standard library. The MacBook probe was inspected as reference material; its
 scratch directories and alternate indexing backends were not copied.
 
+## Public object-layer additions
+
+Test Py now implements Core Py PYC-43/PYC-44, including public session close,
+runtime membership tokens, state inspection, keyed enumeration/removal, own
+definitions, snapshots, schema/instance descriptions and combined readings.
+See [the shared API](../../gyldan-core-py/dev-docs/OBJECT_LAYER_API.md).
+Readings can reuse a matching cached result without fetching a scalar again;
+misses include defaults and cold-reference class metadata in one captured view.
+The evaluator consumes the one shared Python Query AST directly. Query keys
+retain their kinds, and a wrapped no-key selector retains scalar semantics.
+
 ## Delivered behavior
 
 - One immutable publication history per unit, with append-ordered slot events
@@ -61,7 +72,8 @@ and tested for new schema/referenced instances, but its final provider-wide
 acceptance remains a contract handshake. Exact-concept lookup retains the
 baseline; derived instances are included in listing and condition queries.
 
-Deferred catalogue, opening/provider and object-facade additions are not supplied.
+The deferred catalogue and folder opening/provider APIs are not supplied;
+the required object-facing APIs are now provided under PYC-43.
 No persistence or interprocess sharing is claimed. Native durability, OS fault
 and rebuild checks remain native-provider work. This is a working first version,
 not a declaration that every TPY/PYC acceptance row is complete.

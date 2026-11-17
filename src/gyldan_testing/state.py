@@ -5,7 +5,7 @@ from dataclasses import dataclass, field
 from threading import Lock, RLock
 from types import MappingProxyType
 
-from gyldan_core import LayerChange, NotAcceptable, Version
+from gyldan_core import DatabaseIdentity, LayerChange, NotAcceptable, Version
 from gyldan_core.values import _uuid
 
 _DELETED = object()
@@ -57,6 +57,7 @@ class _Transaction:
 
 class _Owner:
     def __init__(self, ids):
+        self.identity = DatabaseIdentity()
         self.ids = ids
         self.units = {}
         self.used = set()
