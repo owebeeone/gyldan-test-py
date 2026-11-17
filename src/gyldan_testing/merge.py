@@ -18,9 +18,9 @@ from .schema import (
 from .state import _ABSENT, _DELETED, _capture, _identity, _raw, _slots
 
 
-def _merge(child, keys):
+def _merge(child, keys, *, parent=None):
     child._check(mutable=True)
-    if child._unit.parent is None:
+    if not child._unit.parents:
         raise NotAllowed("root_merge")
     if child._tx is not None:
         raise NotAllowed("transaction_open")
@@ -29,7 +29,16 @@ def _merge(child, keys):
         or any(not isinstance(k, PropertyKey) for k in keys)
     ):
         raise NotAcceptable("invalid_selection")
-    parent = child._storage._handle(child._unit.parent)
+    if parent is None:
+        if len(child._unit.parents) != 1:
+            raise NotAcceptable("merge_parent_required")
+        parent = child._storage._handle(child._unit.parents[0])
+    elif not isinstance(parent, type(child)):
+        raise NotAcceptable("invalid_merge_parent")
+    if parent._storage._session.owner is not child._storage._session.owner:
+        raise NotAcceptable("foreign_parent")
+    if parent._unit not in child._unit.parents:
+        raise NotAcceptable("not_direct_parent")
     parent._check(mutable=True)
     if parent._tx is not None:
         raise NotAllowed("transaction_open")

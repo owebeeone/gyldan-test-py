@@ -88,47 +88,46 @@ It has two jobs:
   is checked against its property's type when the call is made.
 - **TPY-18.** An id is the text of a UUID, taken from the source of ids. The
   built-in concepts have the ids gyldan-core-py fixes.
-- **TPY-19.** *Later.* It implements each call added to the interface of
+- **TPY-19.** It implements each call added to the interface of
   gyldan-core-py, with the same answers as the native database. The calls
-  are those gyldan-core-py lists under its Deferred section; no list is
-  kept here.
+  follow Core Py's current ABCs and API addenda; no separate list is kept here.
 
 ### The catalogue
 
-- **TPY-20.** *Later.* It supplies a catalogue in memory that stands for a folder of
+- **TPY-20.** It supplies a catalogue in memory that stands for a folder of
   databases, so that code which opens, creates and chooses a database is
   tested without files.
-- **TPY-21.** *Later.* The catalogue in memory holds any number of databases, each with
+- **TPY-21.** The catalogue in memory holds any number of databases, each with
   an id, and gives each as a store of TPY-2.
-- **TPY-22.** *Later.* A test can put the catalogue in memory into each state a real
+- **TPY-22.** A test can put the catalogue in memory into each state a real
   folder can be in that a caller has to handle: no database; one; several; a
   database that is refused; a handle of a database that another writer
   holds. It then behaves as the native database does in that state. A writer
   holds one handle, never a whole database: the other handles of that
   database can still be written.
-- **TPY-23.** *Later.* A database opened twice from one catalogue in memory is one
+- **TPY-23.** A database opened twice from one catalogue in memory is one
   database: what is committed through one is read through the other. A second
   writer of a handle is refused while the first has a transaction open on
   that handle. Writers of different handles are not refused.
 
-## Interface (proposed)
+## Implemented interface
 
 Module `gyldan_testing`.
 
 ```python
 class MemoryStorage(StorageIf):
     """A database in memory. Implements gyldan_core.StorageIf."""
-    def __init__(self, *, ids: Callable[[], str] | None = None) -> None: ...   # ids: TPY-8, TPY-18
+    def __init__(self, *, ids: Callable[[], str] | None = None, database_id: str | None = None) -> None: ...   # ids: TPY-8, TPY-18
     def get_handle(self, key: str) -> Handle: ...
 
 
-class MemoryCatalog:
+class MemoryCatalog(DatabaseCatalog):
     """Stands for a folder of databases (TPY-20)."""
-    def __init__(self) -> None: ...
+    def __init__(self, *, ids: Callable[[], str] | None = None) -> None: ...
 
-    def create(self, *, database_id: str | None = None) -> MemoryStorage: ...
-    def open(self, database_id: str | None = None, *, read_only: bool = False) -> StorageIf: ...
-    def databases(self) -> list[str]: ...
+    def create(self, name: str, *, database_id: str | None = None) -> MemoryStorage: ...
+    def open(self, database_id: str | None = None, *, name: str | None = None, root_journal: str | None = None, read_only: bool = False) -> StorageIf: ...
+    def databases(self) -> list[DatabaseInfo]: ...
 
     # Setting up states for a test (TPY-22)
     def refuse(self, database_id: str, reason: str) -> None: ...
@@ -180,25 +179,21 @@ Choices that need no further decision.
   each instance in each layer, searched for the newest entry at or before a
   change.
 
-## Deferred
+## Promoted catalogue and layer support
 
-Not in the first build. Each is an addition that can be made later without
-undoing what is built first.
+TPY-19 through TPY-23 are implemented. `MemoryCatalog` models a folder without
+filesystem access. It preserves immutable diagnostics and shares database
+owners across independent sessions. Selection, read-only mode and per-handle
+writer guards follow [Core Py's API](../../gyldan-core-py/dev-docs/CATALOG_AND_HISTORY_API.md).
+The same update implements explicit per-layer history, ordered multiple parents,
+explicit merge destinations, derived lookup and keyed store writes. Core Py's
+random-query conformance runs against this provider after each model operation.
 
-- **The catalogue in memory:** TPY-20 to TPY-23. It is needed only once
-  opening a database is part of the Python interface, which is settled with
-  gyldan-core-py's additions.
-- **The calls added to the Python interface:** TPY-19. They are implemented
-  here when gyldan-core-py's additions are settled. The object layer of
-  gyldan-python, its queries included, runs on this store only once they
-  are.
-
-Decisions that go with them, to be made then:
-
-- **Whether the catalogue appears in the Python interface at all.** TPY-20
-  to TPY-23 follow from requirement PYC-11 of gyldan-core-py. If opening a
-  database stays outside the interface, the catalogue in memory has no user.
+Native directory scanning, journal/header validation, durability, rebuilding and
+interprocess coordination remain outside this in-memory implementation. The
+catalogue's refusal seam tests API error propagation, not real file recovery.
 
 ## Open decisions
 
-None.
+None for the implemented pure Python scope. Native-provider agreement and
+filesystem/fault acceptance require their own implementations and evidence.

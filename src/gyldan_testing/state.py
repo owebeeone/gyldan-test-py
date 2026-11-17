@@ -5,7 +5,7 @@ from dataclasses import dataclass, field
 from threading import Lock, RLock
 from types import MappingProxyType
 
-from gyldan_core import DatabaseIdentity, LayerChange, NotAcceptable, Version
+from gyldan_core import DatabaseIdentity, LayerChange, NotAcceptable, NotThere, Version
 from gyldan_core.values import _uuid
 
 _DELETED = object()
@@ -36,7 +36,7 @@ class _Envelope:
 class _Unit:
     identity: str
     label: str
-    parent: object
+    parents: tuple
     mode: object
     initial_parent: tuple
     envelope: _Envelope
@@ -65,6 +65,7 @@ class _Owner:
         self.lock = RLock()
         self.attempts = {}
         self.reserved = set()
+        self.database_uuid = None
 
     def allocate(self):
         with self.lock:
@@ -76,26 +77,77 @@ class _Owner:
 
 
 class _Session:
-    def __init__(self, owner):
+    def __init__(self, owner, *, read_only=False):
         self.owner = owner
         self.pid = os.getpid()
         self.closed = False
         self.stale = False
         self.handles = {}
+        self.read_only = read_only
 
 
 def _version(view):
     return Version(tuple(LayerChange(unit.identity, pub.number) for unit, pub in view))
 
 
-def _capture(unit):
+def _merge_views(views):
+    result = []
+    seen = {}
+    for view in views:
+        for unit, pub in view:
+            if unit.identity in seen:
+                if seen[unit.identity] is not pub:
+                    raise NotAcceptable("inconsistent_parent_versions")
+                continue
+            seen[unit.identity] = pub
+            result.append((unit, pub))
+    return tuple(result)
+
+
+def _capture(unit, path=()):
     # Caller holds the owner's short registry/publication lock. No transaction
     # holds that lock while application code runs.
     pub = unit.envelope.current
-    if unit.parent is None:
+    if unit.identity in path:
+        raise NotAcceptable("handle_cycle")
+    if not unit.parents:
         return ((unit, pub),)
-    parents = unit.initial_parent if unit.mode.value == "cow" else _capture(unit.parent)
+    parents = (
+        unit.initial_parent
+        if unit.mode.value == "cow"
+        else _merge_views(
+            _capture(parent, path + (unit.identity,)) for parent in unit.parents
+        )
+    )
     return ((unit, pub),) + parents
+
+
+def _project(unit, publications, path=()):
+    if unit.identity in path:
+        raise NotAcceptable("handle_cycle")
+    if unit.identity not in publications:
+        raise NotThere("version")
+    return ((unit, publications[unit.identity]),) + _merge_views(
+        _project(parent, publications, path + (unit.identity,))
+        for parent in unit.parents
+    )
+
+
+def _ancestor_first(view):
+    publications = {unit.identity: pub for unit, pub in view}
+    seen = set()
+    result = []
+
+    def visit(unit):
+        if unit.identity in seen:
+            return
+        seen.add(unit.identity)
+        for parent in unit.parents:
+            visit(parent)
+        result.append((unit, publications[unit.identity]))
+
+    visit(view[0][0])
+    return tuple(result)
 
 
 def _identity(view, identity, tx=None):
@@ -133,7 +185,7 @@ def _slots(view, tx=None):
 
 def _instances(view, tx=None):
     seen = set()
-    for _, pub in reversed(view):
+    for _, pub in _ancestor_first(view):
         for identity in pub.created:
             if identity not in seen:
                 seen.add(identity)

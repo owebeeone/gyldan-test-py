@@ -10,7 +10,10 @@ open; it does not claim every acceptance row is complete.
 The object layer now uses the implemented Core Py PYC-43/PYC-44 calls, documented
 in [the API addendum](../../gyldan-core-py/dev-docs/OBJECT_LAYER_API.md). The older
 proposed spelling/provider-handshake remarks below are superseded for those
-calls. The catalogue and native provider work remain deferred.
+calls. The later [catalogue/history addendum](../../gyldan-core-py/dev-docs/CATALOG_AND_HISTORY_API.md)
+now authorizes and specifies `MemoryCatalog`, explicit layer history, ordered
+parents, derived lookup and random Query conformance. Native provider work
+remains separate. These addenda supersede earlier proposal spellings below.
 
 ## Responsibility and boundary
 
@@ -38,15 +41,15 @@ references, not dependencies. Runtime code remains inside this boundary.
 Keep exactly one history representation and one implementation. Do not add
 dictionary and tree backends, copy native data structures into Python, or
 reuse the production engine's record-application code as the reference. The
-deferred in-memory folder catalogue remains deferred (TPY-20 through TPY-23).
-Neither a public `MemoryCatalog` stub nor filesystem-shaped opening methods
-are needed to run the first-build semantic suite.
+in-memory folder catalogue implements TPY-20 through TPY-23, with no files
+or native dependencies. Its selection and session tests are part of acceptance.
 
 ## Package and public contract
 
 | Module | Responsibility |
 | --- | --- |
-| `gyldan_testing.__init__` | Export `MemoryStorage`; no additional public function or eager test imports. |
+| `gyldan_testing.__init__` | Export `MemoryStorage` and `MemoryCatalog`; no eager test imports. |
+| `catalog` | Named create/list/open, immutable diagnostics and test refusal/writer fixtures. |
 | `storage` | Database owner, sessions, named root lookup, lifecycle and test-factory bindings. |
 | `state` | Frozen publication, unit, instance, parent-edge and history-event records. |
 | `history` | Sorted-history predecessor lookup and unit-qualified history selection. |
@@ -72,17 +75,12 @@ including through another session over the owner. No `main` name is selected
 implicitly. Do not generate different built-in identities or infer the
 manifest from native code at import time.
 
-Every model ABC is implemented. TPY-19 defers only calls still deferred by
-core-py; PYC-42 now requires condition trees, listing, query execution and
-result metadata. Consume these through core-py's interface rather than adding
-reference-only extensions. Exact new cursor/result/descriptor spellings remain
-provider-owned proposals; the semantics are specified below. Other interface
-additions still marked deferred by core-py remain deferred here. No object-layer
-code reaches private helpers.
-TPY-17 permits no extra public store, handle or instance method and no extra
-module-level function. Conformance factory adapters and fault controls remain
-private test fixtures. Optional provider protocols remain proposals owned by
-core-py; they do not authorize a public `MemoryStorageProvider` here.
+Every current Core Py ABC is implemented. The named APIs and shared tests in
+Core Py's object and catalogue/history addenda are authoritative, including
+public `MemoryCatalog` setup helpers. No object-layer code reaches private
+helpers. Native-only provider protocols require separate implementation and
+acceptance; no runtime dependency beyond Core Py and the standard library is
+introduced here.
 
 The following public behavior is part of the reference, not native emulation:
 
@@ -165,17 +163,16 @@ A read operation captures one view at entry and passes it to every internal
 lookup. Reads must not reacquire the latest publication halfway through schema
 resolution, value-with-definition lookup, a query or instance enumeration.
 
-The view is a chain of immutable unit publications. A root has one element.
-Its direct-parent list is empty; a first-build child has one parent in the
-same logical database. Reject self-parenting, indirect cycles and a list with
-more than one parent, rather than silently selecting its first element.
-The root handle UUID may equal the logical database UUID. This direct-parent
-metadata is distinct from a complete `Version` and from concept inheritance.
-These model checks need no common file header or filesystem implementation.
-A COW child uses the parent view captured when it was created. A live overlay
-uses the latest parent view at the start of each operation. For nested chains,
-apply each edge's mode rather than flattening all ancestors to their current
-state.
+The view is an ordered, deduplicated graph of immutable unit publications.
+A root has no parents. Child creation takes the receiver first plus explicit
+additional parents, all distinct, same-database, live and outside transactions.
+Resolution walks complete parent views in order, retaining tombstones and
+selecting the first visible slot. Shared ancestor coordinates must agree;
+incompatible frozen bases raise `inconsistent_parent_versions` because Version
+names each layer once. The root UUID may equal the logical database UUID.
+A COW child freezes the combined creation-time parent view; an overlay captures
+current compatible parent views at operation/transaction boundaries. This is
+independent of concept inheritance and requires no file headers.
 
 For a coherent live overlay capture, collect publication identities down the
 chain, then collect the mutable overlay identities again. Accept only if the
@@ -493,29 +490,25 @@ or identify creation events that changed no property. History selectors select
 exact normalized PropertyKeys, combine matching positions without duplicates,
 and retain the view used for selection.
 
-Changes in different units are not one scalar timeline. Adopt the coordinated
-proposal for inherited history ordering: ancestor-first, then ascending local
-changes within a unit. Core/core-py own acceptance of that ordering and the
-view selected for an inherited event. Public `last_change_number` returns
-core-py's `LayerChange(handle UUID, local change)`; `get_version` returns its
-complete `Version`. Commit returns the target-unit scalar, and merge returns
-the parent's scalar. `at` and `record_at` accept either a complete `Version` or
-a scalar belonging to the receiving handle's layer. A parent position must
-never be passed to a child's scalar `at`. Internal history entries retain
-their complete view as well as the qualified change; exact helper spelling
-does not introduce an alternative public coordinate type.
-`previous(instance)` returns an instance bound to the selected event's view,
-not a live instance or a child handle retargeted with an unrelated number.
-It returns `None` when there is no earlier touch. `record_at` refuses an
-instance absent from the selected historical view. `iterator` visits the
-handle then descendants depth first in child creation order; `iterator_for`
-deduplicates changes touching its normalized selectors and visits each layer
-oldest first under the coordinated cross-layer ordering. Fixed-handle history
-never observes changes after its captured version.
+Changes in different units are not one scalar timeline. Every history call
+selects one layer with `layer_uuid`, defaulting to the receiver. `history` lists
+its committed instance touches; `previous` selects the penultimate touch and
+binds the result to that layer's fixed publication with recorded ancestry.
+`last_change_number` returns a qualified LayerChange or raises if there are no
+local touches. `last_property_change` returns a coordinate or None for a slot;
+`changed_properties` enumerates slot events in a requested publication.
+Fixed views bound all history by their captured coordinates.
+
+`at`/`record_at` accept a complete Version or a local change number, never an
+ancestor's unqualified number. Scalar fixing restores the recorded ancestry.
+`iterator` traverses descendants depth first, once per handle in a DAG;
+`iterator_for` combines matching property events once, oldest first in only the
+selected layer. It returns handles for that layer, not a child retargeted with
+an unrelated counter. Pending edits do not appear in committed history.
 
 Child creation, unit close and merge are administrative transactions of their
 own; they refuse an already-active caller transaction. Child creation prepares
-the child's initial publication and immutable one-element parent list,
+the child's initial publication and ordered immutable parent list,
 validates the acyclic same-database relationship, then publishes the parent's
 child-list event. The new child is not returned before both are visible as one
 completed administrative action. The reference may serialize the short
@@ -599,8 +592,8 @@ The suite's small oracle is separate from this production reference: do not
 import this repository's history/merge/query helpers into that oracle. This
 repository adds isolated tests for its private invariants and injected failures.
 Gyldan-python owns object facade tests and runs them over this store;
-folder-provider tests run against a folder provider, since TPY-20 through
-TPY-23 remain deferred. Its YIDL dependency does not become an import here.
+catalogue conformance runs against MemoryCatalog. Native file scanning,
+rebuild and recovery tests still require a real folder provider. Its YIDL dependency does not become an import here.
 
 | Requirement | Design coverage | Acceptance evidence to implement |
 | --- | --- | --- |
@@ -622,8 +615,8 @@ TPY-23 remain deferred. Its YIDL dependency does not become an import here.
 | TPY-16 | Property-wise fallback, staging and no-op commit | Instrument a one-property read for no unrelated property gathering; inspect local changed-slot histories; verify call-time type checks, store-property ownership and no new change for no-op. |
 | TPY-17 | Public contract boundary | Compare exported functions and store/handle/instance methods with core-py's accepted interface; factory/fault adapters remain private test fixtures. |
 | TPY-18 | ID source and bootstrap manifest | Validate UUID source results, identical built-in IDs in several owners, deterministic collisions/refusals and distinct runtime membership despite matching logical test IDs. |
-| TPY-19 | Deferred calls follow core-py | Implement required PYC-42 queries/listing and outcome calls; keep deferred interface additions and PYC-32's long random-query extension outside first-build completion. |
-| TPY-20, TPY-21, TPY-22, TPY-23 | Explicitly deferred catalogue | No first-build claim for folder simulation, refusal injection or catalogue reopening; preserve capability-specific future acceptance tests separately. |
+| TPY-19 | Current calls follow core-py | Implement the object and catalogue/history addenda, plus the independent random Query extension. |
+| TPY-20, TPY-21, TPY-22, TPY-23 | Implemented memory catalogue | Empty/one/many inventories, named selectors, refusal injection, repeated sessions, read-only opens and per-unit writer contention; no filesystem claim. |
 | TPY-24 | Definition helpers, builders and scalar/keyed reads | Match every PYC-14/15/21–25 acceptance/refusal, default removal/revision with stable shared definition identity, builder reuse and atomic failure preserving earlier staging. |
 | TPY-25 | Complete versions and recorded parent bases | Diverging local sequences in a handle tree; `get_version`, integer/Version `at`, fixed-history bounds and `record_at` match an independent model of every change's base. |
 
@@ -651,8 +644,8 @@ transaction refusals, with no publication on any refused operation. A selected
 merge of a COW child's inherited slot must restore its captured older value
 over a newer parent value.
 Exercise empty-root/one-parent lineage, runtime-owner separation, root UUID
-equal to database UUID and refusal of foreign parents, cycles and unsupported
-multiple-parent input. No file-header or directory-copy machinery belongs in
+equal to database UUID, ordered multiple parents, explicit merge destinations,
+tombstone precedence and refusal of foreign/duplicate/incompatible parents. No file-header or directory-copy machinery belongs in
 these model fixtures.
 
 Outcome fixtures cover committed numbered and unnumbered operations, rollback,
@@ -692,8 +685,9 @@ Through gyldan-python, lookup/query/reference paths reuse the same canonical
 object and repeated runs do not create sibling handles/classes or rebind it.
 
 Focused query conformance and these integration cases are required now.
-PYC-32's long randomized query extension remains deferred; the existing seeded
-model traces remain required without silently promoting that extension.
+PYC-32 adds two 700-operation seeded Query traces with independent predicates
+and slot models, simultaneous transactions, seven-layer child trees, complete
+and selected merges, typed values, live/fixed reads and property history.
 
 Differential runs are orchestrated by core-py/gyldan-python: label created IDs
 in traces if native identity injection is unavailable and compare their graph
@@ -723,42 +717,25 @@ in the sections above.
    PYC-42 listing/query results with owned descriptors, separate matching and
    class-schema views, explicit unavailable-class metadata and original-handle
    binding. Run focused query conformance and existing seeded differential
-   model traces; keep PYC-32's long random-query extension deferred.
+   model traces plus PYC-32's long random-query extension.
 6. Bind gyldan-python's object suite to the private construction fixture.
    Validate lifecycle/provider separation and packaging on supported Python
-   targets; folder tests stay with their provider.
+   targets; run the memory-catalogue cases and retain native filesystem tests
+   with their provider.
 
-Completion requires every nondeferred TPY acceptance row, complete model ABC
-coverage and the Python-only conformance suite to pass. Provider/consumer
-handshakes still needed are cross-layer history ordering/view selection,
-bootstrap fixtures, selected-merge dependency ordering and proposed
-result/type spellings. They do not authorize a catalogue, native backend,
-migration subsystem or external dependency in this repository.
+Completion of this reference scope requires all current ABCs, the shared model,
+layer, Query and catalogue suites, plus installed-wheel object-layer integration.
+The five-environment GCI qualification is recorded in [VALIDATION.md](VALIDATION.md).
 
-## Provider decisions and scope findings
+## Provider decisions and limits
 
-Core-py's open decision 1 does not yet choose whether `get_concept_instance`
-accepts a derived concept or exact concept only. The reference must use the
-provider's eventual rule and matching conformance case; query listing's
-required inclusion of derived instances does not settle this separate call.
-Core/core-py also retain a decision about cross-layer history ordering and the
-view chosen for an inherited event. The ancestor-first policy above is a
-coordinated design proposal, not a new requirement imposed by this member.
-These decisions affect corresponding acceptance cases, while ordinary
-same-layer reads, writes and history can be implemented independently.
+Per-layer history and ordered parent precedence with explicit merge destination
+are approved choices. Exact concept lookup remains the default; derived lookup
+is opt-in. The combined reading/cache/reference contract is specified by Core
+Py's object API, rather than left as a separate provider proposal.
 
-PYC-42 settles query/list identity and class-metadata delivery. Its exact
-Python result/graph accessor spellings remain a core-py handshake, not a
-missing capability or a reason to add permanent query handles. It does not
-settle the separate cold scalar-reference or live value-cache boundaries
-recorded in core-py's design. Those affect broader object-attribute guarantees;
-returning complete query metadata and focused query conformance do not depend
-on adding a scalar batch API.
-
-TPY-20 through TPY-23 and the current deferred core-py provider interface do
-not authorize an in-memory folder catalogue in this pass. The practical
-limitation is that this reference cannot validate folder selection, directory
-discovery or paused-rebuild repair; those tests use the native folder provider.
-This does not block the required memory model or object-layer tests. Adding
-that catalogue requires a separate scope decision when its requirements are
-promoted. No external dependency change is required or established here.
+MemoryCatalog proves Python selection/session/writer behavior only. Native
+filesystem discovery, header membership, rebuilding, durability and interprocess
+coordination still require native providers. Native adoption of the new calls
+and semantic comparison against this reference are separate acceptance work.
+No native backend, migration subsystem or external runtime dependency is added.

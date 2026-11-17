@@ -430,11 +430,12 @@ def test_bootstrap_failure_does_not_claim_root_name():
     assert store.get_handle("good").get_id() == "good"
 
 
-def test_cross_layer_history_explicitly_reports_unsettled_policy():
+def test_history_defaults_to_current_layer_and_selects_parent_explicitly():
     _, root, _, instance = _world(MemoryStorage)
     child = root.create_handle(Mode.OVERLAY)
-    with pytest.raises(NotAllowed, match="unsettled_cross_layer_history"):
-        child.previous(instance)
+    assert child.previous(instance) is None
+    assert child.history(instance) == ()
+    assert child.history(instance, layer_uuid=root.get_version().layers[0].handle_uuid)
 
 
 def test_retained_unread_state_after_injected_commit_io_failure():

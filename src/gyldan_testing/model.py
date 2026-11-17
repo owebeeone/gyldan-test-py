@@ -179,6 +179,14 @@ class _Instance(ConceptInstance):
     def get_property(self, property_name):
         return self.get_keyed_property(property_name, None)
 
+    def get_property_or(self, property_name, default=None):
+        slot = _slot(self._identity, property_name)
+        view, tx = self._handle._read()
+        if _identity(view, self._identity, tx) is _ABSENT:
+            raise NotThere("instance")
+        value = _raw(view, slot, tx)
+        return default if value is _ABSENT else value
+
     def get_keyed_property(self, property_name, property_instance_id):
         from gyldan_core import QueryKey
 

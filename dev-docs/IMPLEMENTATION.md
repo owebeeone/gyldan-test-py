@@ -41,9 +41,9 @@ retain their kinds, and a wrapped no-key selector retains scalar semantics.
   lack class metadata until committed. Returned instances retain their original
   handle; retained cursors freeze membership/metadata, not later property reads.
 
-Root naming and bootstrap install together. Separate private session fixtures
-exercise owner sharing, writer contention, session invalidation and process
-guards without adding public store/folder methods. A memory owner never simulates
+Root naming and bootstrap install together. The public `MemoryCatalog` supplies independent sessions sharing one owner,
+named create/list/open selectors, read-only mode and refusal/writer fixtures.
+Private fixtures additionally exercise session invalidation and process guards. A memory owner never simulates
 durable publication, journal replay, rebuilding or uncertain disk commits.
 
 ## Validation
@@ -63,17 +63,36 @@ GCI runner transport and invoke these checks; CMake compiles no Python extension
 and is not required to install either package. Debug/Release in this bridge are
 GCI configuration labels, not different Python compilation modes.
 
-## Explicit first-version limits
+## Catalogue and layer additions
 
-Cross-layer `previous` and property-history iteration return the named
-`unsettled_cross_layer_history` refusal when they need the still-open Core policy.
-Same-layer history works. The selected merge dependency policy is implemented
-and tested for new schema/referenced instances, but its final provider-wide
-acceptance remains a contract handshake. Exact-concept lookup retains the
-baseline; derived instances are included in listing and condition queries.
+`MemoryCatalog(DatabaseCatalog)` models any number of named databases with
+immutable inventory diagnostics. Creation installs its entry only after all
+candidate allocations succeed. Every open selects from the complete inventory;
+no-selector opens require exactly one database and duplicate-root UUID claims
+are refused. Repeated sessions share committed publications and per-unit writer
+guards; closing one leaves the others usable. Read-only sessions cannot mutate
+or perform unit lifecycle operations. Public refusal and writer-reservation
+fixtures set up unavailable-database and per-handle contention cases.
 
-The deferred catalogue and folder opening/provider APIs are not supplied;
-the required object-facing APIs are now provided under PYC-43.
-No persistence or interprocess sharing is claimed. Native durability, OS fault
-and rebuild checks remain native-provider work. This is a working first version,
-not a declaration that every TPY/PYC acceptance row is complete.
+Explicit `layer_uuid` selects history, previous values, last changes and
+property-history iteration. Changed-property enumeration uses the requested
+publication and fixed views exclude later history. Ordered multiple parents
+use first-parent precedence, retain tombstones and require a direct merge
+destination. Child installation prepares every registry/list update before
+publication and releases acquired guards after failures. Conflicting frozen
+versions of a shared ancestor are refused rather than misrepresented.
+
+Derived lookup is opt-in. Raw scalar absence can return a supplied default,
+without substituting schema defaults or masking provider errors. Keyed store
+writes retain the same typed keys as ordinary properties. ObjectHandle forwards
+additional parents through this public Core Py API.
+
+The common contract and examples are in
+[Core Py's API addendum](../../gyldan-core-py/dev-docs/CATALOG_AND_HISTORY_API.md).
+
+## Provider limits
+
+No persistence or interprocess sharing is claimed. Native directory scanning,
+durability, OS fault and rebuild checks remain native-provider work. A memory
+refusal fixture proves error propagation only. Native implementation agreement
+on merge dependencies and the added APIs requires its own conformance runs.

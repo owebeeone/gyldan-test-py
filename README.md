@@ -29,8 +29,22 @@ results remain bound to the original handle for subsequent property reads.
 
 For a sibling workspace checkout, `uv sync --extra test` installs the local
 Core Py dependency, and `uv run pytest` runs the tests. See
-[implementation notes](dev-docs/IMPLEMENTATION.md) for scope and remaining
-cross-layer history decisions. The folder catalogue remains deferred.
+[implementation notes](dev-docs/IMPLEMENTATION.md) for scope and the
+[catalogue/history API](../gyldan-core-py/dev-docs/CATALOG_AND_HISTORY_API.md).
 
 The public object-facing reading, snapshot, tagged-key and membership APIs are
 specified in [Core Py's API addendum](../gyldan-core-py/dev-docs/OBJECT_LAYER_API.md).
+
+```python
+from gyldan_testing import MemoryCatalog
+
+folder = MemoryCatalog()
+store = folder.create("example")
+root = store.get_handle("main")
+reader = folder.open(name="example", read_only=True)
+assert reader.database_id() == store.database_id()
+```
+
+The catalogue implements folder selection and session behavior without files.
+`folder.databases()` preserves names, UUIDs and diagnostics; multiple databases
+require an explicit selector. `refuse` and `hold_writer` are test setup helpers.
