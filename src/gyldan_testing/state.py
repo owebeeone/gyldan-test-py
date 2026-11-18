@@ -133,23 +133,6 @@ def _project(unit, publications, path=()):
     )
 
 
-def _ancestor_first(view):
-    publications = {unit.identity: pub for unit, pub in view}
-    seen = set()
-    result = []
-
-    def visit(unit):
-        if unit.identity in seen:
-            return
-        seen.add(unit.identity)
-        for parent in unit.parents:
-            visit(parent)
-        result.append((unit, publications[unit.identity]))
-
-    visit(view[0][0])
-    return tuple(result)
-
-
 def _identity(view, identity, tx=None):
     if tx is not None and identity in tx.created:
         return tx.created[identity]
@@ -185,7 +168,7 @@ def _slots(view, tx=None):
 
 def _instances(view, tx=None):
     seen = set()
-    for _, pub in _ancestor_first(view):
+    for _, pub in view:
         for identity in pub.created:
             if identity not in seen:
                 seen.add(identity)

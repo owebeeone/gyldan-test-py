@@ -206,12 +206,14 @@ instance's other properties. Explicit batch and query calls inspect only their
 requested selections. A transaction retains only changed slots and its pinned
 base, not an eagerly materialized copy of each instance it touches.
 
-Instance listings traverse captured ancestry in the coordinated ancestor-first
-order, then each unit's local creation order, yielding each visible UUID once.
-An instance visible in more than one layer is not returned twice. A concept
-query includes derived-concept instances and pending creations; ancestry
-membership is resolved in that query's view. No dictionary iteration order is
-used as an accidental global creation clock.
+Instance listings follow Engine's creation order (ENG-44). They return the
+requested concept's instances first, then instances of each derived concept
+in visible concept order. Within each concept, committed local creations come
+first, followed by committed creations in captured ancestor order, nearest
+first for a single-parent chain. Each layer preserves its own creation order
+and a UUID appears only at its nearest layer. Pending creations follow the
+committed instances of their concept in creation call order. Editing an
+inherited instance leaves its listing position unchanged.
 
 ## Transactions and failure atomicity
 

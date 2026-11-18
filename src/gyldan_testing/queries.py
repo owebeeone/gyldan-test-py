@@ -4,6 +4,7 @@ import math
 from types import MappingProxyType
 
 from gyldan_core import (
+    ROOT_CONCEPT_ID,
     ConceptDescriptor,
     Condition,
     NotAcceptable,
@@ -147,11 +148,23 @@ def _query(handle, concept, condition):
         raise NotAcceptable("invalid_condition")
     view, tx = handle._read()
     _require_concept(view, concept, tx)
+    by_concept = {}
+    for identity in _instances(view, tx):
+        actual = _identity(view, identity, tx)
+        by_concept.setdefault(actual, []).append(identity)
+    concepts = [concept]
+    concepts.extend(
+        candidate
+        for candidate in by_concept.get(ROOT_CONCEPT_ID, ())
+        if candidate != concept
+        and candidate in by_concept
+        and _is_a(view, candidate, concept, tx)
+    )
     matches = tuple(
         (identity, actual)
-        for identity in _instances(view, tx)
-        if _is_a(view, actual := _identity(view, identity, tx), concept, tx)
-        and _evaluate(condition, identity, view, tx)
+        for actual in concepts
+        for identity in by_concept.get(actual, ())
+        if _evaluate(condition, identity, view, tx)
     )
     schema = view
     graph = _descriptors(schema, tuple(dict.fromkeys(actual for _, actual in matches)))
