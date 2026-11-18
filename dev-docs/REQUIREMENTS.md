@@ -12,15 +12,15 @@ added to that interface included, and nothing more.
 
 It has two jobs:
 
-- **Speed.** Code written against the Python interface is tested with no
-  native build, no folder and no other process.
+- **Speed.** Code written against the Python interface is tested in process
+  using an in-memory database and installed Python packages.
 - **Reference.** It is simple enough to read and be sure of. The same
   conformance tests run against it and against the native database, so a
   difference between them is a fault in one of them.
 
 ## Where it sits
 
-- **Uses:** gyldan-core-py, and the Python standard library.
+- **Uses:** gyldan-core-py, gyldan-validator and the Python standard library.
 - **Used by:** no repository. Tests use it: those of the object layer of
   [gyldan-python](../../gyldan-python/dev-docs/REQUIREMENTS.md), and those
   of any program written against the Python interface. See
@@ -31,8 +31,9 @@ It has two jobs:
 
 ### The store
 
-- **TPY-1.** It is pure Python and imports only the standard library and
-  gyldan-core-py. Installing it needs no compiler.
+- **TPY-1.** Its own implementation is pure Python. Installing from wheels
+  needs no compiler. Gyldan Validator supplies the native primitives needed
+  by its Python rule evaluator.
 - **TPY-2.** It implements every abstract class of gyldan-core-py and passes
   that repository's conformance suite.
 - **TPY-17.** It adds no public function or method to a store, a handle or an
@@ -68,6 +69,10 @@ It has two jobs:
   ordinary property values. Each is read and written through the same calls
   as any value and has history, so that a concept is defined and read on
   this store as on the native database.
+  A definition's optional value-only validator is stored as JSON metadata
+  and checked when a definition or default is written. Data assignments
+  use the validator in the effective definition. The built-in shared name
+  definition installs the identifier rule.
 - **TPY-14.** It follows extension between concepts as gyldan-core states it:
   inherited properties are written and read like a concept's own, and the
   writes to `extends` and `properties` are checked.

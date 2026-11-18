@@ -8,7 +8,7 @@ version = "0.1.0"
 description = "Readable in-memory reference implementation of the Gyldan Python model"
 requires-python = ">=3.12"
 readme = "README.md"
-dependencies = ["gyldan-core-py>=0.1.0,<0.2"]
+dependencies = ["gyldan-core-py>=0.1.0,<0.2", "gyldan-validator>=0.1.0,<0.2"]
 
 [project.optional-dependencies]
 test = ["pytest>=8"]
@@ -18,6 +18,7 @@ packages = ["src/gyldan_testing"]
 
 [tool.uv.sources]
 gyldan-core-py = { path = "../gyldan-core-py", editable = true }
+gyldan-validator = { path = "../gyldan-validator" }
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

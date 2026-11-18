@@ -234,6 +234,7 @@ class _Handle(Handle):
             "required",
             "default",
             "target_concept",
+            "validator",
         ):
             _validate_topology(tx.base, candidate)
         self._tx = candidate

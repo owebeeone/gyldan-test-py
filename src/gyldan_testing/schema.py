@@ -1,5 +1,7 @@
 """Schema is ordinary property data, resolved through one captured view."""
 
+from functools import lru_cache
+
 from gyldan_core import (
     ROOT_CONCEPT_ID as C,
 )
@@ -18,7 +20,12 @@ from gyldan_core import (
 from gyldan_core import (
     PropertyValue as V,
 )
-from gyldan_core.builtins import _DEFINITIONS
+from gyldan_core._property_validator import (
+    compile_property_validator,
+    validator_value,
+)
+from gyldan_core.builtins import NAME_VALIDATOR_JSON, _DEFINITIONS
+from gyldan_validator import Result
 
 from .state import _ABSENT, _identity, _instances, _raw, _slots
 
@@ -48,15 +55,28 @@ def _require_concept(view, identity, tx=None):
         raise NotAcceptable("not_concept")
 
 
+def _extends_target(key, value):
+    if (
+        type(key) is not str
+        or value.property_type is not T.CONCEPT_INSTANCE
+        or value.value is None
+    ):
+        raise NotAcceptable("wrong_value_kind")
+    if not key:
+        raise NotAcceptable("empty_property_name")
+    if key != value.value:
+        raise NotAcceptable("invalid_key")
+    return value.value
+
+
 def _parents(view, identity, tx=None):
     _require_concept(view, identity, tx)
     result = []
-    for _, value in _entries(view, identity, "extends", tx):
-        if value.property_type is not T.CONCEPT_INSTANCE or value.value is None:
-            raise NotAcceptable("invalid_parent")
-        _require_concept(view, value.value, tx)
-        if value.value not in result:
-            result.append(value.value)
+    for key, value in _entries(view, identity, "extends", tx):
+        target = _extends_target(key, value)
+        _require_concept(view, target, tx)
+        if target not in result:
+            result.append(target)
     return tuple(result)
 
 
@@ -69,6 +89,19 @@ def _is_a(view, concept, expected, tx=None, path=()):
         _is_a(view, parent, expected, tx, path + (concept,))
         for parent in _parents(view, concept, tx)
     )
+
+
+@lru_cache(maxsize=128)
+def _compiled_validator(document, declared):
+    return compile_property_validator(document, declared)
+
+
+def _validate_rule(document, declared, value):
+    if document.property_type is not T.STRING:
+        raise NotAcceptable("invalid_validator")
+    rule = _compiled_validator(document.value, declared)
+    if value is not _ABSENT and rule.evaluate(validator_value(value)) is not Result.PASS:
+        raise NotAcceptable("validator_failed")
 
 
 def _definition(view, identity, tx=None):
@@ -108,10 +141,12 @@ def _definition(view, identity, tx=None):
             "element_type",
             "value_type",
             "target_concept",
+            "validator",
         )
         if (v := _get(view, identity, n, tx)) is not _ABSENT
     )
-    target = dict(metadata).get("target_concept")
+    definition_metadata = dict(metadata)
+    target = definition_metadata.get("target_concept")
     if target is not None and target.value is not None:
         _require_concept(view, target.value, tx)
     if (
@@ -128,6 +163,8 @@ def _definition(view, identity, tx=None):
             and not _is_a(view, actual, target.value, tx)
         ):
             raise NotAcceptable("reference_target_mismatch")
+    if "validator" in definition_metadata:
+        _validate_rule(definition_metadata["validator"], declared, default)
     return PropertyDescriptor(
         identity,
         name.value,
@@ -168,7 +205,8 @@ def _definitions(view, concept, tx=None, path=()):
 def _validate_topology(view, tx):
     names = set()
     for identity in _instances(view, tx):
-        if _identity(view, identity, tx) == C:
+        concept = _identity(view, identity, tx)
+        if concept == C:
             _definitions(view, identity, tx)
             name = _get(view, identity, "name", tx)
             if name is _ABSENT or name.property_type is not T.STRING or not name.value:
@@ -176,6 +214,8 @@ def _validate_topology(view, tx):
             if name.value in names:
                 raise NotAcceptable("duplicate_concept_name")
             names.add(name.value)
+        elif concept == P and _get(view, identity, "validator", tx) is not _ABSENT:
+            _definition(view, identity, tx)
 
 
 def _validate_assignment(view, slot, value, tx):
@@ -203,6 +243,17 @@ def _validate_assignment(view, slot, value, tx):
             and not _is_a(view, target_concept, target.value, tx)
         ):
             raise NotAcceptable("reference_target_mismatch")
+    if concept == C and slot.property_name == "extends":
+        _extends_target(slot.property_instance_id, value)
+    if (
+        concept == P
+        and slot.property_name == "validator"
+        and slot.property_instance_id is not None
+    ):
+        raise NotAcceptable("wrong_key_kind")
+    validator = dict(definition.metadata).get("validator")
+    if validator is not None:
+        _validate_rule(validator, definition.property_type, value)
 
 
 def _bootstrap():
@@ -230,4 +281,6 @@ def _bootstrap():
             put(identity, "shape", shape, T.STRING)
         if target is not None:
             put(identity, "target_concept", target, T.CONCEPT_INSTANCE)
+        if name == "name":
+            put(identity, "validator", NAME_VALIDATOR_JSON, T.STRING)
     return created, slots

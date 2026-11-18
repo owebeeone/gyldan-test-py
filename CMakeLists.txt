@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.25)
-# GCI currently qualifies C++ toolchains. This bridge enables that qualification
-# but compiles no extension: the packages themselves are pure Python wheels.
+# Test-Py and Core-Py are pure Python. The wheel check also builds Validator's
+# native primitives and installs all three packages together.
 project(gyldan_test_py_checks LANGUAGES CXX)
 find_package(Python3 3.12 REQUIRED COMPONENTS Interpreter)
 enable_testing()

@@ -35,6 +35,8 @@ from gyldan_core import (
     TransactionStatus as Status,
 )
 from gyldan_core.conformance.cases import _world
+from gyldan_core.validation import field
+from gyldan_core.validation import value as subject
 from gyldan_testing import MemoryStorage
 from gyldan_testing.history import _append, _seek
 from gyldan_testing.state import _Session
@@ -188,6 +190,134 @@ def test_merge_creation_schema_reference_cycles_and_atomic_failure():
     root.rollback()
 
 
+@pytest.mark.parametrize(
+    ("key", "reason"),
+    [
+        ("wrong-key", "invalid_key"),
+        (str(UUID(int=0)), "invalid_key"),
+        (17, "wrong_value_kind"),
+        (False, "wrong_value_kind"),
+        (1.5, "wrong_value_kind"),
+        (None, "wrong_value_kind"),
+        ("", "empty_property_name"),
+    ],
+)
+def test_schema_inheritance_rejects_wrong_entry_key_atomically(key, reason):
+    _, root, parent, _ = _world(MemoryStorage)
+    root.start_transaction()
+    child = root.get_concept("concept").get_concept_builder("Child").build()
+    instance = root.get_instance(child)
+    reference = V(parent, T.CONCEPT_INSTANCE)
+    before = root._tx
+
+    with pytest.raises(NotAcceptable) as error:
+        instance.set_keyed_property("extends", key, reference)
+
+    assert error.value.reason == reason
+    assert root._tx is before
+    assert instance.get_property_keys("extends") == ()
+    assert not root.concept_is_a(child, parent)
+
+    instance.set_keyed_property("extends", parent, reference)
+    root.commit()
+    assert root.concept_is_a(child, parent)
+
+
+def test_shared_name_definition_validates_concept_and_property_names():
+    _, root, concept, _ = _world(MemoryStorage)
+    concept_schema = root.get_concept("concept")
+    property_schema = root.get_concept("property")
+    name_definition = concept_schema.get_property_definition("name")
+    assert (
+        property_schema.get_property_definition("name").get_instance_id()
+        == name_definition.get_instance_id()
+    )
+    assert name_definition.get_property("validator").property_type is T.STRING
+
+    root.start_transaction()
+    existing = root.get_instance(concept)
+    before = root._tx
+    with pytest.raises(NotAcceptable, match="validator_failed"):
+        concept_schema.get_concept_builder("class").build()
+    with pytest.raises(NotAcceptable, match="validator_failed"):
+        existing.define_property("bad name", T.STRING, False)
+    with pytest.raises(NotAcceptable, match="validator_failed"):
+        existing.set_property("name", V("bad\0name", T.STRING))
+    assert root._tx is before
+    assert existing.get_property("name") == V("Item", T.STRING)
+
+
+def test_property_validator_metadata_and_default_are_checked_atomically():
+    _, root, concept, instance = _world(MemoryStorage)
+    root.start_transaction()
+    item = root.get_instance(concept)
+    before = root._tx
+    rule = subject >= 0
+    with pytest.raises(NotAcceptable, match="validator_failed"):
+        item.define_property("count", T.NUMBER, False, V(-1, T.NUMBER), validator=rule)
+    with pytest.raises(NotAcceptable, match="unsupported_validator"):
+        item.define_property(
+            "count", T.NUMBER, False, validator=subject >= field("value")
+        )
+    assert root._tx is before
+
+    item.define_property("count", T.NUMBER, False, V(1, T.NUMBER), validator=rule)
+    definition = item.get_property_definition("count")
+    assert definition.get_property("validator") == V(rule.to_json(), T.STRING)
+    before = root._tx
+    with pytest.raises(NotAcceptable, match="invalid_validator"):
+        definition.set_property("validator", V("{}", T.STRING))
+    with pytest.raises(NotAcceptable, match="wrong_key_kind"):
+        definition.set_keyed_property("validator", "rule", V(rule.to_json(), T.STRING))
+    with pytest.raises(NotAcceptable, match="validator_failed"):
+        definition.set_property("validator", V((subject > 1).to_json(), T.STRING))
+    with pytest.raises(NotAcceptable, match="validator_failed"):
+        definition.set_property("default", V(-1, T.NUMBER))
+    record = root.get_instance(instance)
+    with pytest.raises(NotAcceptable, match="validator_failed"):
+        record.set_property("count", V(-1, T.NUMBER))
+    assert root._tx is before
+    assert record.get_property("count") == V(1, T.NUMBER)
+
+    record.set_property("count", V(2, T.NUMBER))
+    root.commit()
+    assert record.get_property("count") == V(2, T.NUMBER)
+
+
+def test_merge_applies_the_destination_property_validator():
+    _, root, concept, instance = _world(MemoryStorage)
+    child = root.create_handle(Mode.COW)
+    child.start_transaction()
+    child.get_instance(instance).set_property("value", V(-1, T.NUMBER))
+    child.commit()
+
+    root.start_transaction()
+    root.get_instance(concept).define_property(
+        "value", T.UNKNOWN, False, validator=subject >= 0
+    )
+    root.commit()
+    before = root.get_version()
+    with pytest.raises(NotAcceptable, match="validator_failed"):
+        child.merge()
+    assert root.get_version() == before
+    with pytest.raises(NotThere):
+        root.get_instance(instance).get_property("value")
+
+
+def test_property_regex_validator_uses_full_match():
+    _, root, concept, instance = _world(MemoryStorage)
+    root.start_transaction()
+    root.get_instance(concept).define_property(
+        "code", T.STRING, False, validator=subject.matches_regex(r"[A-Z]{2}")
+    )
+    record = root.get_instance(instance)
+    with pytest.raises(NotAcceptable, match="validator_failed"):
+        record.set_property("code", V("AA-1", T.STRING))
+    record.set_property("code", V("AA", T.STRING))
+    root.commit()
+    assert record.get_property("code") == V("AA", T.STRING)
+
+
 def test_schema_inheritance_diamond_cycles_and_conflicts():
     _, root, concept, _ = _world(MemoryStorage)
     root.start_transaction()
@@ -196,16 +326,16 @@ def test_schema_inheritance_diamond_cycles_and_conflicts():
     right = meta.get_concept_builder("Right").build()
     leaf = meta.get_concept_builder("Diamond").build()
     root.get_instance(left).set_keyed_property(
-        "extends", "base", V(concept, T.CONCEPT_INSTANCE)
+        "extends", concept, V(concept, T.CONCEPT_INSTANCE)
     )
     root.get_instance(right).set_keyed_property(
-        "extends", "base", V(concept, T.CONCEPT_INSTANCE)
+        "extends", concept, V(concept, T.CONCEPT_INSTANCE)
     )
     root.get_instance(leaf).set_keyed_property(
-        "extends", "left", V(left, T.CONCEPT_INSTANCE)
+        "extends", left, V(left, T.CONCEPT_INSTANCE)
     )
     root.get_instance(leaf).set_keyed_property(
-        "extends", "right", V(right, T.CONCEPT_INSTANCE)
+        "extends", right, V(right, T.CONCEPT_INSTANCE)
     )
     assert set(root.get_instance(leaf).get_property_definitions()) == {
         "value",
@@ -213,7 +343,7 @@ def test_schema_inheritance_diamond_cycles_and_conflicts():
     }
     with pytest.raises(NotAcceptable, match="concept_cycle"):
         root.get_instance(concept).set_keyed_property(
-            "extends", "cycle", V(leaf, T.CONCEPT_INSTANCE)
+            "extends", leaf, V(leaf, T.CONCEPT_INSTANCE)
         )
     with pytest.raises(NotAcceptable, match="definition_conflict"):
         root.get_instance(left).define_property("value", T.STRING, False)
@@ -310,7 +440,7 @@ def test_recursive_descriptor_graph_derived_results_and_schema_start_view():
     definition.set_property("target_concept", V(concept, T.CONCEPT_INSTANCE))
     derived = root.get_concept("concept").get_concept_builder("Derived").build()
     root.get_instance(derived).set_keyed_property(
-        "extends", "base", V(concept, T.CONCEPT_INSTANCE)
+        "extends", concept, V(concept, T.CONCEPT_INSTANCE)
     )
     actual = root.get_instance(derived).create_instance()
     root.commit()

@@ -1,8 +1,9 @@
 # gyldan-test-py
 
-A readable, pure Python 3.12+ in-memory reference database. Its runtime imports
-only `gyldan-core-py` and the standard library. Install with pip; no native build
-is required. It is test support, not a persistent product database.
+A readable in-memory reference database for Python 3.12 and later. The
+implementation is Python and uses `gyldan-core-py` and `gyldan-validator`.
+Validator wheels supply the native regex and Unicode primitives. Building
+Validator from source requires a C++ toolchain.
 
 ```python
 from gyldan_core import PropertyType, PropertyValue
@@ -28,7 +29,7 @@ for a transaction. History and query metadata retain immutable views. Query
 results remain bound to the original handle for subsequent property reads.
 
 For a sibling workspace checkout, `uv sync --extra test` installs the local
-Core Py dependency, and `uv run pytest` runs the tests. See
+Core Py and Validator dependencies, and `uv run pytest` runs the tests. See
 [implementation notes](dev-docs/IMPLEMENTATION.md) for scope and the
 [catalogue/history API](../gyldan-core-py/dev-docs/CATALOG_AND_HISTORY_API.md).
 

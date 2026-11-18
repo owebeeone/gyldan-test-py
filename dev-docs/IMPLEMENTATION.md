@@ -1,8 +1,9 @@
 # Reference implementation
 
 The first implementation is an installable `gyldan_testing` package exporting
-only `MemoryStorage`. Runtime dependencies are `gyldan-core-py` and the Python
-standard library. The MacBook probe was inspected as reference material; its
+only `MemoryStorage`. Runtime dependencies are `gyldan-core-py`,
+`gyldan-validator` and the Python standard library. The MacBook probe was
+inspected as reference material; its
 scratch directories and alternate indexing backends were not copied.
 
 ## Public object-layer additions

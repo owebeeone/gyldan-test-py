@@ -23,6 +23,7 @@ def run(*args, cwd=None):
 def main():
     project = Path(__file__).resolve().parents[1]
     core = project.parent / "gyldan-core-py"
+    validator = project.parent / "gyldan-validator"
     build = Path(sys.argv[1]).resolve()
     build.mkdir(parents=True, exist_ok=True)
     environment = build / "python-env"
@@ -32,7 +33,18 @@ def main():
     wheels = build / "wheels"
     wheels.mkdir(exist_ok=True)
     # --no-deps avoids resolving unpublished sibling versions from an index.
-    run(python, "-m", "pip", "wheel", "--no-deps", "--wheel-dir", wheels, core, project)
+    run(
+        python,
+        "-m",
+        "pip",
+        "wheel",
+        "--no-deps",
+        "--wheel-dir",
+        wheels,
+        validator,
+        core,
+        project,
+    )
     packages = sorted(wheels.glob("gyldan_*.whl"))
     run(python, "-m", "pip", "install", "--force-reinstall", "--no-deps", *packages)
     run(python, "-m", "pip", "install", "pytest>=8")

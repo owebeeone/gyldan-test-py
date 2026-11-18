@@ -19,6 +19,7 @@ from gyldan_core import (
 from gyldan_core import (
     PropertyValue as V,
 )
+from gyldan_core._property_validator import property_validator_json
 from gyldan_core.values import _text
 
 from .schema import (
@@ -113,7 +114,9 @@ class _Instance(ConceptInstance):
             raise NotAcceptable("undefined_property")
         return definitions[property_name]
 
-    def define_property(self, name, property_type, required, default=None):
+    def define_property(
+        self, name, property_type, required, default=None, *, validator=None
+    ):
         _text(name, nonempty=True)
         if (
             not isinstance(property_type, T)
@@ -130,6 +133,7 @@ class _Instance(ConceptInstance):
         handle = self._handle
         tx = handle._writing()
         own = _own_definitions(tx.base, self._identity, tx)
+        validator_document = property_validator_json(validator, property_type, default)
         identity = (
             own[name].identity
             if name in own
@@ -140,10 +144,17 @@ class _Instance(ConceptInstance):
             _slot(identity, "property_type"): V(property_type.value, T.STRING),
             _slot(identity, "required"): V(required, T.BOOLEAN),
             _slot(identity, "default"): _DELETED if default is None else default,
+            _slot(identity, "validator"): (
+                _DELETED
+                if validator_document is None
+                else V(validator_document, T.STRING)
+            ),
             _slot(self._identity, "properties", name): V(identity, T.CONCEPT_INSTANCE),
         }
         created = {} if name in own else {identity: P}
         candidate = handle._stage(created=created, edits=edits)
+        name_slot = _slot(identity, "name")
+        _validate_assignment(tx.base, name_slot, edits[name_slot], candidate)
         _validate_topology(tx.base, candidate)
         if (
             default is not None
