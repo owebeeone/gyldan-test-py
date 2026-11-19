@@ -237,6 +237,15 @@ def _validate_topology(view, tx):
             _definition(view, identity, tx)
 
 
+def _changes_write_validation(view, slot, tx):
+    name = slot.property_name
+    if name in ("validator", "property_type", "target_concept"):
+        return _identity(view, slot.record_id, tx) == P
+    if name in ("extends", "properties"):
+        return _identity(view, slot.record_id, tx) == C
+    return False
+
+
 def _validate_assignment(view, slot, value, tx):
     concept = _identity(view, slot.record_id, tx)
     if concept is _ABSENT:

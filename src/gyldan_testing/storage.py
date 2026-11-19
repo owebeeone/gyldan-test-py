@@ -28,7 +28,14 @@ from gyldan_core import (
 from gyldan_core.values import _key, _text, _uuid
 
 from .history import _append
-from .schema import _bootstrap, _get, _slot, _validate_assignment, _validate_topology
+from .schema import (
+    _bootstrap,
+    _changes_write_validation,
+    _get,
+    _slot,
+    _validate_assignment,
+    _validate_topology,
+)
 from .state import (
     _ABSENT,
     _DELETED,
@@ -488,6 +495,13 @@ class _Handle(Handle):
             self._finish(tx, TransactionOutcome(Status.NOT_COMMITTED))
             return pub.number
         _validate_topology(tx.base, tx)
+        # A restored schema slot can still have governed a surviving value.
+        if edits and any(
+            _changes_write_validation(tx.base, slot, tx) for slot in tx.edits
+        ):
+            for slot, value in edits.items():
+                if value is not _DELETED:
+                    _validate_assignment(tx.base, slot, value, tx)
         number = pub.number + 1
         slots, store_history, touches, created = (
             dict(pub.slots),

@@ -90,7 +90,9 @@ It has two jobs:
   transaction records only the properties it changed, and one that changed
   nothing takes no change number. A store property is kept with history
   under its transaction's change number and belongs to one handle. A value
-  is checked against its property's type when the call is made.
+  is checked against its property's type when the call is made. If a
+  transaction edits schema that can govern assignments, commit checks surviving
+  value writes against the final pending schema, even if the edit was restored.
 - **TPY-18.** An id is the text of a UUID, taken from the source of ids. The
   built-in concepts have the ids gyldan-core-py fixes.
 - **TPY-19.** It implements each call added to the interface of
