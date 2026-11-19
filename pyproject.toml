@@ -1,10 +1,12 @@
 [build-system]
-requires = ["hatchling>=1.26"]
+requires = ["hatchling>=1.27"]
 build-backend = "hatchling.build"
 
 [project]
 name = "gyldan-test-py"
 version = "0.1.0"
+license = "GPL-3.0-only"
+license-files = ["LICENSE", "COPYRIGHT"]
 description = "Readable in-memory reference implementation of the Gyldan Python model"
 requires-python = ">=3.12"
 readme = "README.md"
