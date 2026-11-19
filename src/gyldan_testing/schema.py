@@ -24,10 +24,12 @@ from gyldan_core._property_validator import (
     compile_property_validator,
     validator_value,
 )
-from gyldan_core.builtins import NAME_VALIDATOR_JSON, _DEFINITIONS
+from gyldan_core.builtins import NAME_VALIDATOR_JSON, VALIDATOR_PROPERTY_ID, _DEFINITIONS
 from gyldan_validator import Result
 
 from .state import _ABSENT, _identity, _instances, _raw, _slots
+
+_NAME_DEFINITION_ID = next(identity for identity, name, *_ in _DEFINITIONS if name == "name")
 
 
 def _slot(identity, name, key=None):
@@ -203,6 +205,23 @@ def _definitions(view, concept, tx=None, path=()):
 
 
 def _validate_topology(view, tx):
+    for owner, name, definition in (
+        (C, "name", _NAME_DEFINITION_ID),
+        (P, "name", _NAME_DEFINITION_ID),
+        (P, "validator", VALIDATOR_PROPERTY_ID),
+    ):
+        if _raw(view, _slot(owner, "properties", name), tx) != V(definition, T.CONCEPT_INSTANCE):
+            raise NotAcceptable("unsupported_validator")
+    for definition in (_NAME_DEFINITION_ID, VALIDATOR_PROPERTY_ID):
+        if _get(view, definition, "property_type", tx) != V(T.STRING.value, T.STRING):
+            raise NotAcceptable("unsupported_validator")
+    rule = _get(view, _NAME_DEFINITION_ID, "validator", tx)
+    if (
+        rule is _ABSENT
+        or _compiled_validator(rule.value, T.STRING).to_json() != NAME_VALIDATOR_JSON
+    ):
+        raise NotAcceptable("unsupported_validator")
+
     names = set()
     for identity in _instances(view, tx):
         concept = _identity(view, identity, tx)

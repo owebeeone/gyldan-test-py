@@ -247,6 +247,35 @@ def test_shared_name_definition_validates_concept_and_property_names():
     assert existing.get_property("name") == V("Item", T.STRING)
 
 
+def test_shared_name_validator_and_its_schema_bindings_are_protected():
+    _, root, _, _ = _world(MemoryStorage)
+    concept_schema = root.get_concept("concept")
+    property_schema = root.get_concept("property")
+    name = concept_schema.get_property_definition("name")
+    validator = property_schema.get_property_definition("validator")
+    rule = name.get_property("validator")
+
+    root.start_transaction()
+    before = root._tx
+    for edit in (
+        lambda: name.remove_property("validator"),
+        lambda: name.set_property("validator", V((subject != "").to_json(), T.STRING)),
+        lambda: name.set_property("property_type", V("unknown", T.STRING)),
+        lambda: validator.remove_property("property_type"),
+        lambda: concept_schema.remove_keyed_property("properties", "name"),
+        lambda: property_schema.remove_keyed_property("properties", "validator"),
+    ):
+        with pytest.raises(NotAcceptable, match="unsupported_validator"):
+            edit()
+        assert root._tx is before
+    assert name.get_property("validator") == rule
+    with pytest.raises(NotAcceptable, match="validator_failed"):
+        concept_schema.get_concept_builder("class").build()
+    concept_schema.get_concept_builder("ValidName").build()
+    root.commit()
+    assert root.get_concept("ValidName").get_property("name") == V("ValidName", T.STRING)
+
+
 def test_property_validator_metadata_and_default_are_checked_atomically():
     _, root, concept, instance = _world(MemoryStorage)
     root.start_transaction()
