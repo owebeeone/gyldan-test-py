@@ -651,6 +651,22 @@ class _Handle(Handle):
             instance_id
         )
 
+    def created_instances(self, change):
+        if not isinstance(change, LayerChange):
+            raise NotAcceptable("invalid_change")
+        _, pub, _ = self._layer(change.handle_uuid)
+        if change.change_number > pub.number:
+            raise NotThere("change")
+        # `created` is cumulative for the layer; an instance's first touch is
+        # the change that created it.
+        return tuple(
+            sorted(
+                identity
+                for identity in pub.created
+                if pub.touches.get(identity, (None,))[0] == change.change_number
+            )
+        )
+
     def changed_properties(self, change):
         if not isinstance(change, LayerChange):
             raise NotAcceptable("invalid_change")
