@@ -152,7 +152,11 @@ def test_delta_reports_added_removed_and_updated(chain):
     found = delta(handle, selection, start, handle.get_version())
     assert set(found.added) == set()
     assert labels(names, found.removed) == {"c"}
-    assert labels(names, found.updated) == {"d"}
+    # d's label changed; b's summary leaves `next` out, but b's latest change moved.
+    assert labels(names, found.updated) == {"b", "d"}
+    record = found.updated[ids["b"]]
+    assert dict(record.values) == {"label": V("b", T.STRING)}
+    assert record.changes == (handle.last_change_number(ids["b"]),)
 
 
 def test_inward_step_requires_a_concept():
