@@ -1,0 +1,1048 @@
+"""Pinned, detached schema migration trials for the reference provider."""
+
+import json
+from dataclasses import dataclass, field, replace
+from hashlib import sha256
+
+from gyldan_core import (
+    MigrationFailed,
+    NotAcceptable,
+    NotAllowed,
+    NotThere,
+    QueryKey,
+    QueryView,
+)
+from gyldan_core import (
+    PropertyType as T,
+)
+from gyldan_core import (
+    PropertyValue as V,
+)
+from gyldan_core.builtins import NAME_VALIDATOR_JSON
+from gyldan_core.migrations import (
+    MigrationAssessment,
+    MigrationInvocation,
+    MigrationMode,
+    MigrationProposal,
+    MigrationReadEvidence,
+    MigrationReportRow,
+    MigrationSchemaSnapshot,
+    PreparedMigration,
+    PythonMigrationScript,
+    ValidatorRetention,
+    assessment_digest,
+    canonical_digest,
+    canonical_json,
+    encode_definition,
+    encode_graph,
+    encode_key,
+    encode_topology,
+    encode_value,
+    migration_callback,
+    proposal_digest,
+    read_digest,
+    read_set_digest,
+    scan_digest,
+)
+from gyldan_core.migrations import (
+    MigrationOutcome as Outcome,
+)
+from gyldan_core.values import _text, _uuid
+
+from ._migration_schema import (
+    _affected_concepts,
+    _entry_type,
+    _fallback_conflicts,
+    _field,
+    _graph,
+    _normalize_graph,
+    _project_publisher,
+    _same_binding,
+    _unrelated_bindings,
+    _validate_changed_definitions,
+)
+from .queries import _descriptors
+from .schema import _definitions, _entries, _is_a, _slot, _validate_rule
+from .state import (
+    _ABSENT,
+    _DELETED,
+    _capture,
+    _identity,
+    _instances,
+    _project,
+    _raw,
+    _Transaction,
+    _version,
+)
+
+_MIGRATION_CONCEPT = "a9f61e0a-8b79-5df8-b068-10a06b9f4aac"
+_UNKEYED = QueryKey(None)
+
+
+@dataclass(frozen=True)
+class _Binding:
+    source: tuple
+    target: tuple
+    source_schema: MigrationSchemaSnapshot
+    target_schema: MigrationSchemaSnapshot
+    conflicts: tuple = ()
+    unreadable: str | None = None
+
+    @property
+    def unit(self):
+        return self.source[0][0]
+
+
+@dataclass(frozen=True, eq=False)
+class _Prepared(PreparedMigration):
+    _issuer: object = field(repr=False)
+    _runtime_database: object = field(repr=False)
+    _database_uuid: str = field(repr=False)
+    _migration: str = field(repr=False)
+    _runner: object = field(repr=False)
+    _bindings: tuple = field(repr=False)
+    _topology: tuple = field(repr=False)
+
+
+@dataclass(frozen=True, eq=False)
+class _Assessment(MigrationAssessment):
+    _prepared: _Prepared = field(repr=False)
+    _digest: bytes = field(repr=False)
+    _reads: tuple = field(repr=False)
+    _scans: tuple = field(repr=False)
+
+
+def _normal_proposal(proposal, version):
+    if not isinstance(proposal, MigrationProposal):
+        raise NotAcceptable("invalid_migration")
+    _uuid(proposal.subject_concept)
+    _validate_rule(
+        V(NAME_VALIDATOR_JSON, T.STRING), T.STRING, V(proposal.name, T.STRING)
+    )
+    if not isinstance(proposal.validator_policy, ValidatorRetention):
+        raise NotAcceptable("invalid_migration")
+    script = proposal.script
+    if script is not None:
+        if not isinstance(script, PythonMigrationScript):
+            raise NotAcceptable("invalid_migration")
+        source = _text(script.source, nonempty=True).encode("utf-8")
+        if len(source) > 1024 * 1024:
+            raise NotAcceptable("value_too_large")
+        if not _text(script.class_name, nonempty=True).isidentifier():
+            raise NotAcceptable("invalid_migration")
+        if sha256(source).digest() != script.source_digest:
+            raise NotAcceptable("invalid_migration")
+        _manifest_digest(script.runtime_manifest)
+
+    def ordered_ids(values):
+        result = tuple(sorted(_uuid(identity) for identity in values))
+        if len(result) != len(set(result)):
+            raise NotAcceptable("invalid_migration")
+        return result
+
+    return replace(
+        proposal,
+        target_graph=_normalize_graph(proposal.target_graph, version),
+        depends_on=ordered_ids(proposal.depends_on),
+        input_definitions=ordered_ids(proposal.input_definitions),
+        output_definitions=ordered_ids(proposal.output_definitions),
+    )
+
+
+def _manifest_digest(text):
+    text = _text(text, nonempty=True)
+    encoded = text.encode("utf-8")
+    if len(encoded) > 4 * 1024 * 1024:
+        raise NotAcceptable("value_too_large")
+    try:
+        data = json.loads(text)
+        if not isinstance(data, dict) or canonical_json(data) != encoded:
+            raise ValueError("manifest is not a canonical JSON object")
+        if (
+            set(data)
+            != {
+                "runner",
+                "implementation",
+                "python_version",
+                "cache_tag",
+                "environment_digest",
+                "modules",
+            }
+            or data["runner"] != "gyldan.python_migration.v1"
+        ):
+            raise ValueError("invalid manifest fields")
+        if any(
+            not isinstance(data[key], str)
+            for key in (
+                "implementation",
+                "python_version",
+                "cache_tag",
+            )
+        ):
+            raise ValueError("invalid runtime identity")
+        if not _is_sha256(data["environment_digest"]):
+            raise ValueError("invalid environment digest")
+        modules = data["modules"]
+        if not isinstance(modules, list) or len(modules) > 256:
+            raise ValueError("invalid manifest modules")
+        previous = None
+        for module in modules:
+            if (
+                not isinstance(module, list)
+                or len(module) != 2
+                or not isinstance(module[0], str)
+                or not module[0]
+                or not _is_sha256(module[1])
+            ):
+                raise ValueError("invalid module identity")
+            name = module[0].encode("utf-8")
+            if previous is not None and name <= previous:
+                raise ValueError("unordered or repeated module")
+            previous = name
+    except (TypeError, ValueError) as error:
+        raise NotAcceptable("invalid_migration") from error
+    return sha256(encoded).digest()
+
+
+def _is_sha256(value):
+    return (
+        isinstance(value, str)
+        and len(value) == 64
+        and all(ch in "0123456789abcdef" for ch in value)
+    )
+
+
+def _pin(handle):
+    """Capture topology and immutable publications under the short owner lock."""
+    owner = handle._storage._session.owner
+    with owner.lock:
+        if handle._fixed is not None:
+            base = handle._fixed
+        elif handle._storage._session.stale and handle._tx is not None:
+            base = handle._tx.base
+        else:
+            base = _capture(handle._unit)
+        publications = {unit.identity: pub for unit, pub in base}
+        affected = {handle._unit.identity: base}
+        topology = {}
+
+        def remember(view):
+            unit = view[0][0]
+            if len(unit.parents) > 1:
+                raise NotAcceptable(
+                    "migration_conflict", "migration requires a single parent"
+                )
+            topology[unit.identity] = (
+                unit.identity,
+                unit.parents[0].identity if unit.parents else None,
+                "root" if unit.mode is None else unit.mode.value,
+                unit.closed,
+                _version(view),
+            )
+
+        for unit, _ in base:
+            remember(_project(unit, publications))
+        if handle._fixed is None and not handle._storage._session.stale:
+            pending = list(handle._unit.children)
+            while pending:
+                unit = pending.pop()
+                if len(unit.parents) > 1:
+                    raise NotAcceptable(
+                        "migration_conflict", "migration requires a single parent"
+                    )
+                view = _capture(unit)
+                remember(view)
+                if unit.mode.value == "overlay":
+                    affected[unit.identity] = view
+                    pending.extend(unit.children)
+        topology = tuple(topology[key] for key in sorted(topology))
+        # Preparation obtains private candidate IDs without reserving or
+        # consuming a model identity or creating a transaction attempt.
+        private_ids = tuple(_uuid(owner.ids()) for _ in range(1 + 2 * len(affected)))
+        if len(set(private_ids)) != len(private_ids) or any(
+            value in owner.used or value in owner.reserved for value in private_ids
+        ):
+            raise NotAcceptable("duplicate_id")
+        return base, affected, topology, private_ids
+
+
+def _snapshot(identity, subject, view, graph):
+    encoded = canonical_json(encode_graph(graph))
+    if len(encoded) > 4 * 1024 * 1024:
+        raise NotAcceptable("value_too_large")
+    return MigrationSchemaSnapshot(
+        identity, subject, _version(view), graph, sha256(encoded).digest()
+    )
+
+
+def _prepare(handle, proposal):
+    handle._check()
+    owner = handle._storage._session.owner
+    base, views, topology, private_ids = _pin(handle)
+    proposal = _normal_proposal(proposal, _version(base))
+    subject = proposal.subject_concept
+    if any(
+        _identity(base, ident) != _MIGRATION_CONCEPT for ident in proposal.depends_on
+    ):
+        raise NotAcceptable("migration_dependency_missing")
+    projected_publisher, publisher_graph = _project_publisher(base, proposal)
+    source_graph = _graph(base)
+    _validate_changed_definitions(source_graph, publisher_graph)
+    publication = projected_publisher[0][1]
+    for declarations, graph in (
+        (proposal.input_definitions, source_graph),
+        (proposal.output_definitions, publisher_graph),
+    ):
+        if set(declarations) - {
+            prop.identity for concept in graph for prop in concept.properties
+        }:
+            raise NotAcceptable("invalid_migration")
+    migration, *snapshot_ids = private_ids
+    ids = iter(snapshot_ids)
+    bindings = []
+    for identity, source in sorted(views.items()):
+        target = tuple(
+            (unit, publication if unit is handle._unit else current)
+            for unit, current in source
+        )
+        conflicts, unreadable = (), None
+        if identity == handle._unit.identity:
+            source_graph_for_view, target_graph_for_view = source_graph, publisher_graph
+            conflicts = tuple(_fallback_conflicts(source, target, subject))
+        else:
+            source_graph_for_view = target_graph_for_view = ()
+            try:
+                source_graph_for_view = _graph(source)
+                conflicts = tuple(_fallback_conflicts(source, target, subject))
+                if not conflicts:
+                    target_graph_for_view = _graph(target)
+                    conflicts = tuple(
+                        _unrelated_bindings(
+                            source_graph_for_view,
+                            target_graph_for_view,
+                            subject,
+                            source,
+                        )
+                    )
+                    _validate_changed_definitions(
+                        source_graph_for_view, target_graph_for_view
+                    )
+            except (NotAcceptable, NotThere) as error:
+                unreadable = error.reason
+        bindings.append(
+            _Binding(
+                source,
+                target,
+                _snapshot(next(ids), subject, source, source_graph_for_view),
+                _snapshot(next(ids), subject, target, target_graph_for_view),
+                conflicts,
+                unreadable,
+            )
+        )
+    prepared = _Prepared(
+        proposal,
+        proposal_digest(proposal),
+        canonical_digest(encode_topology(topology)),
+        tuple((identity, version) for identity, _, _, _, version in topology),
+        handle._migration_issuer,
+        owner.identity,
+        owner.database_uuid,
+        migration,
+        handle._migration_runner,
+        tuple(bindings),
+        topology,
+    )
+    handle._migration_prepared[id(prepared)] = prepared
+    return prepared
+
+
+def _origin_slot(view, slot):
+    for unit, publication in view:
+        if slot in publication.slots:
+            value = publication.slots[slot][-1][1]
+            return None if value is _DELETED else value, ["layer", unit.identity]
+    return None, None
+
+
+def _visible_record(view, identity):
+    for unit, publication in view:
+        if identity in publication.created:
+            return publication.created[identity], ["layer", unit.identity]
+    return None, None
+
+
+def _slot_shape(definition, key):
+    shape = _field(definition, "shape")
+    if shape in ("list", "map"):
+        if (
+            key.kind == "none"
+            or shape == "list"
+            and (key.kind != "integer" or key.value < 0)
+        ):
+            raise NotAcceptable("wrong_key_kind")
+        try:
+            return _entry_type(definition)
+        except ValueError as error:
+            raise NotAcceptable("invalid_definition") from error
+    elif shape in ("scalar", "reference") and key.kind != "none":
+        raise NotAcceptable("wrong_key_kind")
+    return definition.property_type
+
+
+@dataclass(frozen=True)
+class _Issue:
+    outcome: Outcome
+    reason: str
+    blocks: bool
+    definition: str | None = None
+    property: str = ""
+    key: QueryKey | None = None
+
+
+class _AssignmentError(NotAcceptable):
+    def __init__(self, reason, definition, key):
+        super().__init__(reason)
+        self.definition = definition
+        self.key = key
+
+    def row(self):
+        return _Issue(
+            Outcome.CONVERSION_FAILED,
+            self.reason,
+            True,
+            self.definition.identity,
+            self.definition.name,
+            self.key,
+        )
+
+
+@dataclass
+class _Result:
+    values: dict
+    owned: dict
+    issues: tuple = ()
+
+
+class _Record:
+    """Read-only record with a single lifetime and evidence sink."""
+
+    def __init__(self, scan, lifetime, side, identity, actual, result=None):
+        self._scan = scan
+        self._lifetime = lifetime
+        self._side = side
+        self._id = identity
+        self._actual = actual
+        self._result = result
+        binding = scan.binding
+        if side == "source":
+            self._view, self._schema = binding.source, binding.source_schema
+        else:
+            self._view, self._schema = binding.target, binding.target_schema
+        self._properties = _definitions(self._view, actual)
+        if all(concept.identity != actual for concept in self._schema.graph):
+            graph = _normalize_graph(
+                _descriptors(self._view, (actual,)).values(), _version(self._view)
+            )
+            self._schema = replace(
+                self._schema, graph=graph, digest=canonical_digest(encode_graph(graph))
+            )
+
+    def _check(self):
+        if not self._lifetime.active:
+            raise NotAllowed("migration_context_ended")
+
+    def _evidence(self, kind, payload, name="", key=_UNKEYED, definition=None):
+        self._scan.reads.append(
+            MigrationReadEvidence(
+                self._scan.binding.unit.identity,
+                self._schema.anchor,
+                self._id,
+                None if definition is None else definition.identity,
+                name,
+                key,
+                kind,
+                self._scan.prepared._migration,
+                self._side,
+                read_digest(kind, payload),
+            )
+        )
+
+    def _existence(self):
+        actual, origin = _visible_record(self._view, self._id)
+        self._evidence("existence", [actual, origin])
+
+    @property
+    def uuid(self):
+        self._check()
+        self._existence()
+        return self._id
+
+    @property
+    def concept_uuid(self):
+        self._check()
+        self._existence()
+        return self._actual
+
+    @property
+    def schema(self):
+        self._check()
+        self._record_schema()
+        return self._schema
+
+    def _record_schema(self):
+        self._evidence("schema", [self._actual, self._schema.digest.hex()])
+
+    def _slot(self, name, key):
+        selector = _slot(self._id, name, key)
+        value, origin = _origin_slot(self._view, selector)
+        if self._result is not None:
+            if selector in self._result.owned:
+                return self._result.owned[selector], [
+                    "step",
+                    self._scan.prepared._migration,
+                ]
+            if selector not in self._result.values and value is not None:
+                return None, None
+        return value, origin
+
+    def get(self, property, key=None):
+        self._check()
+        name = _text(property, nonempty=True)
+        self._check_input(name)
+        return self._read_slot(name, QueryKey(key))
+
+    def _check_input(self, name):
+        definition = self._properties.get(name)
+        inputs = self._scan.prepared.proposal.input_definitions
+        if (
+            self._side == "source"
+            and definition is not None
+            and inputs
+            and definition.identity not in inputs
+        ):
+            raise NotAcceptable("migration_dependency_missing")
+
+    def _read_slot(self, name, key, *, raw=False):
+        definition = self._properties.get(name)
+        value, origin = (
+            self._slot(name, key) if raw or definition is not None else (None, None)
+        )
+        self._evidence(
+            "slot",
+            [
+                None if definition is None else encode_definition(definition),
+                None if value is None else encode_value(value),
+                origin,
+            ],
+            name,
+            key,
+            definition,
+        )
+        return value
+
+    def keys(self, property):
+        self._check()
+        name = _text(property, nonempty=True)
+        self._check_input(name)
+        return self._read_keys(name)
+
+    def _read_keys(self, name, *, raw=False):
+        definition = self._properties.get(name)
+        if definition is None and not raw:
+            keys = ()
+        elif self._result is None:
+            keys = tuple(
+                sorted(QueryKey(k) for k, _ in _entries(self._view, self._id, name))
+            )
+        else:
+            keys = tuple(
+                sorted(
+                    QueryKey(slot.property_instance_id)
+                    for slot in self._result.values
+                    if slot.property_name == name
+                    and slot.property_instance_id is not None
+                )
+            )
+        self._evidence(
+            "keys",
+            [
+                None if definition is None else encode_definition(definition),
+                [[encode_key(key), self._slot(name, key)[1]] for key in keys],
+            ],
+            name,
+            definition=definition,
+        )
+        return keys
+
+    def reference(self, target_uuid):
+        self._check()
+        identity = _uuid(target_uuid)
+        actual, origin = _visible_record(self._view, identity)
+        if actual is None:
+            self._scan.reads.append(
+                MigrationReadEvidence(
+                    self._scan.binding.unit.identity,
+                    self._schema.anchor,
+                    identity,
+                    None,
+                    "",
+                    _UNKEYED,
+                    "existence",
+                    self._scan.prepared._migration,
+                    self._side,
+                    read_digest("existence", [None, origin]),
+                )
+            )
+            raise NotThere("reference")
+        result = None
+        if self._side == "target" and actual in self._scan.affected:
+            result = self._scan.trial(identity, actual)
+            if issue := next((row for row in result.issues if row.blocks), None):
+                raise NotAcceptable(issue.reason)
+        record = _Record(
+            self._scan, self._lifetime, self._side, identity, actual, result
+        )
+        record._existence()
+        return record
+
+
+class _Target(_Record):
+    def _assignment(self, name, key, value):
+        self._check()
+        selector = _slot(self._id, name, key)
+        definition = self._properties.get(name)
+        if definition is None:
+            raise NotAcceptable("invalid_migration_result")
+        outputs = self._scan.prepared.proposal.output_definitions
+        if outputs and definition.identity not in outputs:
+            raise NotAcceptable("invalid_migration_result")
+        key = QueryKey(key)
+        try:
+            if value is None:
+                _slot_shape(definition, key)
+            else:
+                self._scan.validate_value(self, definition, key, value)
+        except NotAcceptable as error:
+            raise _AssignmentError(error.reason, definition, key) from error
+        self._result.owned[selector] = value
+        if value is None:
+            self._result.values.pop(selector, None)
+        else:
+            self._result.values[selector] = value
+
+    def set(self, property, value, key=None):
+        self._check()
+        if not isinstance(value, V):
+            raise NotAcceptable("invalid_migration_result")
+        self._assignment(property, key, value)
+
+    def remove(self, property, key=None):
+        self._assignment(property, key, None)
+
+
+@dataclass
+class _Lifetime:
+    active: bool = True
+
+
+class _Scan:
+    def __init__(self, prepared, binding):
+        self.prepared = prepared
+        self.binding = binding
+        self.affected = (
+            frozenset()
+            if binding.unreadable is not None or binding.conflicts
+            else frozenset(
+                _affected_concepts(binding.source, prepared.proposal.subject_concept)
+            )
+        )
+        self.reads = []
+        self.runtime = None
+        self._done = {}
+        self._active = set()
+
+    def trial(self, identity, actual):
+        if identity in self._active:
+            raise NotAcceptable("migration_cycle")
+        if identity not in self._done:
+            self._active.add(identity)
+            try:
+                self._done[identity] = self._trial(identity, actual)
+            finally:
+                self._active.remove(identity)
+        return self._done[identity]
+
+    def _trial(self, identity, actual):
+        result = _Result({}, {})
+        lifetime = _Lifetime()
+        old = _Record(self, lifetime, "source", identity, actual)
+        new = _Target(self, lifetime, "target", identity, actual, result)
+        issues = []
+        try:
+            old._existence()
+            new._existence()
+            old._record_schema()
+            new._record_schema()
+            for name, definition in sorted(new._properties.items()):
+                stored = self._copy(old, new, definition)
+                if stored:
+                    proposal = self.prepared.proposal
+                    if proposal.script is None:
+                        issues.extend(
+                            _Issue(
+                                Outcome.REPAIR_REQUIRED,
+                                "migration_conversion_required",
+                                True,
+                                definition.identity,
+                                name,
+                                key,
+                            )
+                            for key in stored
+                        )
+                    elif (
+                        proposal.output_definitions
+                        and definition.identity not in proposal.output_definitions
+                    ):
+                        issues.extend(
+                            _Issue(
+                                Outcome.CONVERSION_FAILED,
+                                "invalid_migration_result",
+                                True,
+                                definition.identity,
+                                name,
+                                key,
+                            )
+                            for key in stored
+                        )
+                    else:
+                        for key in stored:
+                            result.owned[_slot(identity, name, key)] = None
+            if self.prepared.proposal.script is not None and (
+                issue := self._invoke(old, new)
+            ):
+                result.issues = (issue,)
+                return result
+            issues.extend(self._validate(new))
+            if not any(issue.blocks for issue in issues):
+                self._project(new)
+        finally:
+            lifetime.active = False
+        result.issues = tuple(issues)
+        return result
+
+    @staticmethod
+    def _copy(old, new, definition):
+        name = definition.name
+        if not _same_binding(old._properties.get(name), definition):
+            # The storage name is visible independently of its binding. Detect
+            # and bind obsolete raw slots even when the old schema did not bind the name.
+            return tuple(
+                key
+                for key in (_UNKEYED, *old._read_keys(name, raw=True))
+                if old._read_slot(name, key, raw=True) is not None
+            )
+        for key in (_UNKEYED, *old._read_keys(name)):
+            if (value := old._read_slot(name, key)) is not None:
+                new._result.values[_slot(new._id, name, key)] = value
+        return ()
+
+    def _invoke(self, old, new):
+        prepared, binding = self.prepared, self.binding
+        script = prepared.proposal.script
+        if prepared._runner is None:
+            return _Issue(Outcome.UNREADABLE, "migration_runner_unavailable", True)
+        try:
+            with migration_callback():
+                manifest = prepared._runner.runtime_manifest()
+                runtime_digest = _manifest_digest(manifest)
+                if manifest != script.runtime_manifest:
+                    expected, supplied = (
+                        json.loads(script.runtime_manifest),
+                        json.loads(manifest),
+                    )
+                    identity_fields = (
+                        "runner",
+                        "implementation",
+                        "python_version",
+                        "cache_tag",
+                    )
+                    same_runtime = all(
+                        expected[key] == supplied[key] for key in identity_fields
+                    )
+                    raise NotAllowed(
+                        "migration_dependency_changed"
+                        if same_runtime
+                        else "migration_runtime_mismatch"
+                    )
+                self.runtime = runtime_digest
+                invocation = MigrationInvocation(
+                    prepared._migration,
+                    prepared._database_uuid,
+                    binding.unit.identity,
+                    old._id,
+                    old._actual,
+                    QueryView(binding.source_schema.anchor),
+                    binding.source_schema,
+                    binding.target_schema,
+                    script,
+                    MigrationMode.ASSESSMENT,
+                    None,
+                )
+                returned = prepared._runner.invoke(invocation, old, new)
+                if returned is not None:
+                    raise NotAcceptable("invalid_migration_result")
+        except _AssignmentError as error:
+            return error.row()
+        except MigrationFailed as error:
+            if isinstance(error.__cause__, _AssignmentError):
+                return error.__cause__.row()
+            reason = error.reason
+        except (NotAcceptable, NotAllowed, NotThere) as error:
+            reason = error.reason
+        except Exception:  # noqa: BLE001 - untyped custom callback failures are report rows.
+            reason = "migration_failed"
+        else:
+            return None
+        outcome = (
+            Outcome.UNREADABLE
+            if reason in {"migration_runtime_mismatch", "migration_dependency_changed"}
+            else Outcome.CONVERSION_FAILED
+        )
+        return _Issue(outcome, reason, True)
+
+    def _validate(self, new):
+        proposal = self.prepared.proposal
+        for definition in sorted(new._properties.values(), key=lambda prop: prop.name):
+            keys = (_UNKEYED, *new.keys(definition.name))
+            for key in keys:
+                selector = _slot(new._id, definition.name, key)
+                value = new.get(definition.name, key)
+                stored = value is not None
+                outcome, blocking = Outcome.REPAIR_REQUIRED, True
+                try:
+                    if value is None:
+                        if _field(definition, "shape") in ("list", "map"):
+                            continue
+                        value = definition.default
+                        if value is None:
+                            if definition.required:
+                                raise NotAcceptable("required_property_missing")
+                            continue
+                    self.validate_value(new, definition, key, value)
+                except NotAcceptable as error:
+                    if selector in new._result.owned and (
+                        value is not None or error.reason == "required_property_missing"
+                    ):
+                        outcome = Outcome.CONVERSION_FAILED
+                    elif error.reason == "validator_failed" and stored:
+                        blocking = (
+                            proposal.validator_policy
+                            is ValidatorRetention.REQUIRE_REPAIR
+                        )
+                    yield _Issue(
+                        outcome,
+                        error.reason,
+                        blocking,
+                        definition.identity,
+                        definition.name,
+                        key,
+                    )
+
+    @staticmethod
+    def validate_value(new, definition, key, value):
+        declared = _slot_shape(definition, key)
+        if declared is not T.UNKNOWN and value.property_type is not declared:
+            raise NotAcceptable("property_type_mismatch")
+        if value.property_type is T.CONCEPT_INSTANCE and value.value is not None:
+            actual, origin = _visible_record(new._view, value.value)
+            new._scan.reads.append(
+                MigrationReadEvidence(
+                    new._scan.binding.unit.identity,
+                    new._schema.anchor,
+                    value.value,
+                    None,
+                    "",
+                    _UNKEYED,
+                    "existence",
+                    new._scan.prepared._migration,
+                    "target",
+                    read_digest("existence", [actual, origin]),
+                )
+            )
+            if actual is None:
+                raise NotAcceptable("invisible_reference")
+            target = _field(definition, "target_concept")
+            if target is not None and not _is_a(new._view, actual, target):
+                raise NotAcceptable("reference_target_mismatch")
+        validator = dict(definition.metadata).get("validator")
+        if validator is not None:
+            _validate_rule(validator, definition.property_type, value)
+
+    @staticmethod
+    def _project(new):
+        result = new._result
+        edits = {
+            slot: _DELETED if value is None else value
+            for slot, value in result.owned.items()
+        }
+        patch = _Transaction(new._scan.prepared._migration, new._view, edits=edits)
+        for name in new._properties:
+            keys = tuple(
+                sorted(
+                    QueryKey(key)
+                    for key, _ in _entries(new._view, new._id, name, patch)
+                )
+            )
+            if keys != new.keys(name):
+                raise NotAcceptable("invalid_migration_result")
+            for key in (_UNKEYED, *keys):
+                value = _raw(new._view, _slot(new._id, name, key), patch)
+                if (None if value is _ABSENT else value) != new.get(name, key):
+                    raise NotAcceptable("invalid_migration_result")
+
+
+def _report_rows(prepared, binding, scan):
+    if binding.unreadable is not None:
+        yield None, None, _Issue(Outcome.UNREADABLE, binding.unreadable, True)
+        return
+    if binding.conflicts:
+        for actual, definition in binding.conflicts:
+            yield (
+                None,
+                actual,
+                _Issue(
+                    Outcome.REPAIR_REQUIRED,
+                    "migration_conflict",
+                    True,
+                    definition.identity,
+                    definition.name,
+                ),
+            )
+        return
+    for identity in sorted(_instances(binding.source)):
+        actual = _identity(binding.source, identity)
+        if actual not in scan.affected:
+            continue
+        try:
+            result = scan.trial(identity, actual)
+        except (NotAcceptable, NotThere) as error:
+            if error.reason in {"invalid_migration_result", "migration_cycle"}:
+                yield (
+                    identity,
+                    actual,
+                    _Issue(Outcome.CONVERSION_FAILED, error.reason, True),
+                )
+            else:
+                yield identity, actual, _Issue(Outcome.UNREADABLE, error.reason, True)
+            continue
+        if result.issues:
+            for issue in result.issues:
+                yield identity, actual, issue
+        else:
+            outcome = (
+                Outcome.PASSES_UNCHANGED
+                if prepared.proposal.script is None
+                else Outcome.PASSES_AFTER_CONVERSION
+            )
+            yield identity, actual, _Issue(outcome, outcome.value, False)
+
+
+def _check_migrations(handle, prepared, report):
+    handle._check()
+    owner = handle._storage._session.owner
+    if (
+        not isinstance(prepared, _Prepared)
+        or handle._migration_prepared.get(id(prepared)) is not prepared
+        or prepared._issuer is not handle._migration_issuer
+        or prepared._runtime_database is not owner.identity
+    ):
+        raise NotAllowed("migration_token_stale")
+    if not callable(report):
+        raise NotAcceptable("invalid_migration")
+    counts = dict.fromkeys(Outcome, 0)
+    all_reads, scans = [], []
+    complete, stop = True, False
+    blocking, runtime = 0, None
+    for binding in prepared._bindings:
+        scan = _Scan(prepared, binding)
+        counts_for_handle = dict.fromkeys(Outcome, 0)
+        blocking_for_handle = 0
+        for identity, actual, issue in _report_rows(prepared, binding, scan):
+            counts_for_handle[issue.outcome] += 1
+            blocking_for_handle += issue.blocks
+            complete = complete and issue.outcome is not Outcome.UNREADABLE
+            with migration_callback():
+                keep_going = report(
+                    MigrationReportRow(
+                        prepared._database_uuid,
+                        binding.unit.identity,
+                        binding.unit.label,
+                        binding.source_schema.anchor,
+                        identity,
+                        actual,
+                        issue.definition,
+                        issue.property,
+                        issue.key,
+                        prepared._migration,
+                        prepared._migration,
+                        issue.outcome,
+                        issue.reason,
+                        issue.blocks,
+                    )
+                )
+            if not keep_going:
+                complete = False
+                stop = True
+                break
+        counts_for_handle = tuple(counts_for_handle.items())
+        for outcome, count in counts_for_handle:
+            counts[outcome] += count
+        blocking += blocking_for_handle
+        runtime = scan.runtime if scan.runtime is not None else runtime
+        all_reads.extend(scan.reads)
+        scans.append(
+            (
+                binding.unit.identity,
+                scan_digest(
+                    binding.unit.identity,
+                    binding.source_schema.anchor,
+                    binding.source_schema.digest,
+                    binding.target_schema.digest,
+                    read_set_digest(scan.reads),
+                    counts_for_handle,
+                    blocking_for_handle,
+                ),
+            )
+        )
+        if stop:
+            break
+    counts = tuple(counts.items())
+    eligible = complete and not blocking
+    reads_digest = read_set_digest(all_reads)
+    scans = tuple(scans)
+    digest = assessment_digest(
+        prepared.proposal_digest,
+        prepared.topology_digest,
+        runtime,
+        reads_digest,
+        scans,
+        counts,
+        blocking,
+        complete,
+        eligible,
+    )
+    return _Assessment(
+        prepared.proposal_digest,
+        prepared.topology_digest,
+        runtime,
+        reads_digest,
+        prepared.versions,
+        complete,
+        eligible,
+        counts,
+        blocking,
+        prepared,
+        digest,
+        tuple(all_reads),
+        scans,
+    )

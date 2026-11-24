@@ -91,6 +91,17 @@ additional parents through this public Core Py API.
 The common contract and examples are in
 [Core Py's API addendum](../../gyldan-core-py/dev-docs/CATALOG_AND_HISTORY_API.md).
 
+## Migration preflight
+
+The reference provider implements read-only proposal preparation and
+assessment. It pins committed ancestry and inherited overlay views under
+the short owner lock, then projects detached schema slots and trials outside
+that lock. COW boundaries remain anchored to creation. Trials stream Core Py
+report rows, including blocking structural fallback conflicts, and use the
+shared canonical evidence and token encoding. The callback guard applies to
+transaction lifecycle, edits and builder buffers across endpoints. Preflight
+creates no transaction attempts or publications.
+
 ## Provider limits
 
 No persistence or interprocess sharing is claimed. Native directory scanning,

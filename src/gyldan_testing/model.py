@@ -20,6 +20,7 @@ from gyldan_core import (
     PropertyValue as V,
 )
 from gyldan_core._property_validator import property_validator_json
+from gyldan_core.migrations import reject_migration_reentry
 from gyldan_core.values import _text
 
 from .schema import (
@@ -255,6 +256,7 @@ class _Builder(ConceptBuilder):
         self.set_keyed_property(property_name, None, value)
 
     def set_keyed_property(self, property_name, property_instance_id, value):
+        reject_migration_reentry()
         self._check()
         # Use the concept UUID temporarily to validate selector syntax without
         # consuming a real identity or consulting database state.

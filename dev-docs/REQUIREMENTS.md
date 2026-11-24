@@ -98,6 +98,15 @@ It has two jobs:
 - **TPY-19.** It implements each call added to the interface of
   gyldan-core-py, with the same answers as the native database. The calls
   follow Core Py's current ABCs and API addenda; no separate list is kept here.
+- **TPY-26.** Migration prepare and preflight use pinned committed views
+  and detached candidate schema and values. They leave model publications,
+  history, attempts and writer ownership intact. Assessment includes live
+  inheriting overlays and retains COW birth ancestry. Migration preflight
+  refuses multiple-parent topologies.
+- **TPY-27.** A trial runner receives immutable old records and detached
+  target records. Conversion, projection and value validation report through
+  the Core Py assessment interface. Supported provider mutations refuse
+  reentry while invoking a runner or delivering an assessment report row.
 
 ### The catalogue
 

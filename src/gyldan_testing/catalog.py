@@ -17,6 +17,7 @@ from gyldan_core import (
     select_database,
     validate_database_name,
 )
+from gyldan_core.migrations import reject_migration_reentry
 from gyldan_core.values import _text, _uuid
 
 from .state import _Session
@@ -41,6 +42,7 @@ class MemoryCatalog(DatabaseCatalog):
         return result
 
     def create(self, name, *, database_id=None):
+        reject_migration_reentry()
         self._check()
         validate_database_name(name)
         if database_id is not None:
@@ -83,6 +85,7 @@ class MemoryCatalog(DatabaseCatalog):
 
     def refuse(self, database_id, reason):
         """Test setup: refuse later opens while preserving inventory diagnostics."""
+        reject_migration_reentry()
         self._check()
         _uuid(database_id)
         _text(reason, nonempty=True)
@@ -98,6 +101,7 @@ class MemoryCatalog(DatabaseCatalog):
     @contextmanager
     def hold_writer(self, database_id, handle_id):
         """Test setup: reserve one named/UUID unit, never the whole database."""
+        reject_migration_reentry()
         self._check()
         _uuid(database_id)
         _text(handle_id, nonempty=True)

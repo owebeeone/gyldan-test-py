@@ -4,6 +4,7 @@ import os
 from contextlib import contextmanager
 from dataclasses import replace
 from uuid import uuid4
+from weakref import WeakValueDictionary
 
 from gyldan_core import (
     ROOT_CONCEPT_ID,
@@ -24,6 +25,11 @@ from gyldan_core import (
 )
 from gyldan_core import (
     TransactionStatus as Status,
+)
+from gyldan_core.migrations import (
+    TransactionInfo,
+    TransactionOrigin,
+    reject_migration_reentry,
 )
 from gyldan_core.values import _key, _text, _uuid
 
@@ -58,6 +64,7 @@ from .state import (
 
 class MemoryStorage(StorageIf):
     def __init__(self, *, ids=None, database_id=None):
+        reject_migration_reentry()
         self._session = _Session(_Owner(ids or (lambda: str(uuid4()))))
         created, _ = _bootstrap()
         self._session.owner.reserved.update(created)
@@ -95,6 +102,7 @@ class MemoryStorage(StorageIf):
         return self._session.read_only
 
     def close(self):
+        reject_migration_reentry()
         if self._session.pid != os.getpid():
             raise NotAllowed("forked")
         self._close()
@@ -130,6 +138,7 @@ class MemoryStorage(StorageIf):
         owner = self._session.owner
         with owner.lock:
             if owner.root is None:
+                reject_migration_reentry()
                 if self._session.read_only:
                     raise NotAllowed("read_only")
                 created, slots = _bootstrap()
@@ -173,14 +182,19 @@ class MemoryStorage(StorageIf):
 
 
 class _Handle(Handle):
-    def __init__(self, storage, unit, fixed=None):
+    def __init__(self, storage, unit, fixed=None, *, migration_runner=None):
         self._storage = storage
         self._unit = unit
         self._fixed = fixed
         self._tx = None
         self._snapshot_tx = None
+        self._migration_runner = migration_runner
+        self._migration_issuer = object()
+        self._migration_prepared = WeakValueDictionary()
 
     def _check(self, *, mutable=False):
+        if mutable:
+            reject_migration_reentry()
         self._storage._check(mutable=mutable)
         if mutable and (self._fixed is not None or self._unit.closed):
             raise NotAllowed("fixed" if self._fixed is not None else "handle_closed")
@@ -273,6 +287,33 @@ class _Handle(Handle):
         self._check()
         return self._tx is not None and not self._storage._session.stale
 
+    def transaction_info(self):
+        if not self.in_transaction():
+            return None
+        tx = self._tx
+        return TransactionInfo(
+            tx.identity, TransactionOrigin.EXPLICIT_USER, _version(tx.base), tx.revision, False
+        )
+
+    def set_migration_runner(self, runner):
+        reject_migration_reentry()
+        self._check()
+        if self._tx is not None:
+            raise NotAllowed("transaction_open")
+        if self._fixed is not None:
+            raise NotAllowed("fixed")
+        self._migration_runner = runner
+
+    def prepare_schema_change(self, proposal):
+        from .migrations import _prepare
+
+        return _prepare(self, proposal)
+
+    def check_migrations(self, prepared, report):
+        from .migrations import _check_migrations
+
+        return _check_migrations(self, prepared, report)
+
     def is_fixed(self):
         self._check()
         return self._fixed is not None
@@ -291,7 +332,9 @@ class _Handle(Handle):
     def snapshot(self, *, committed=False):
         self._storage._check(opening=True)
         view, tx = self._read()
-        result = _Handle(self._storage, self._unit, view)
+        result = _Handle(
+            self._storage, self._unit, view, migration_runner=self._migration_runner
+        )
         result._snapshot_tx = None if committed else tx
         return result
 
@@ -542,6 +585,7 @@ class _Handle(Handle):
         self._finish(tx, TransactionOutcome(Status.NOT_COMMITTED))
 
     def close(self):
+        reject_migration_reentry()
         self._check()
         if self._tx is not None:
             raise NotAllowed("transaction_open")
@@ -608,7 +652,9 @@ class _Handle(Handle):
                     raise NotThere("version")
         else:
             raise NotAcceptable("invalid_version")
-        return _Handle(self._storage, self._unit, fixed)
+        return _Handle(
+            self._storage, self._unit, fixed, migration_runner=self._migration_runner
+        )
 
     def record_at(self, instance_id, version):
         return self.at(version).get_instance(instance_id)
@@ -647,9 +693,10 @@ class _Handle(Handle):
             return None
         unit, _, _ = self._layer(layer_uuid)
         pub = unit.envelope.history[changes[-2].change_number]
-        return _Handle(self._storage, unit, ((unit, pub),) + pub.base).get_instance(
-            instance_id
-        )
+        return _Handle(
+            self._storage, unit, ((unit, pub),) + pub.base,
+            migration_runner=self._migration_runner,
+        ).get_instance(instance_id)
 
     def created_instances(self, change):
         if not isinstance(change, LayerChange):
@@ -725,7 +772,10 @@ class _Handle(Handle):
         numbers = sorted({n for slot in properties for n, _ in pub.slots.get(slot, ())})
         return iter(
             tuple(
-                _Handle(self._storage, unit, ((unit, event),) + event.base)
+                _Handle(
+                    self._storage, unit, ((unit, event),) + event.base,
+                    migration_runner=self._migration_runner,
+                )
                 for n in numbers
                 for event in (unit.envelope.history[n],)
             )
@@ -778,7 +828,7 @@ class _Handle(Handle):
                 child_lists = tuple(
                     (parent, parent.children + (unit,)) for parent in units
                 )
-                handle = _Handle(self._storage, unit)
+                handle = _Handle(self._storage, unit, migration_runner=self._migration_runner)
                 local = dict(self._storage._session.handles)
                 local[identity] = handle
                 owner.units = registry
