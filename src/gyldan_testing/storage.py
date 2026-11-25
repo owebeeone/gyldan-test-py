@@ -582,11 +582,14 @@ class _Handle(Handle):
                 unit.writer.release()
 
     def commit(self):
+        return self._commit_guarded()
+
+    def _commit_guarded(self, *, held_units=()):
         from ._migration_publication import guard_direct_schema
 
         tx = self._writing()
         try:
-            with guard_direct_schema(self, tx):
+            with guard_direct_schema(self, tx, held_units=held_units):
                 return self._commit()
         except OSError:
             # The memory backend has no natural I/O. A private fault fixture can

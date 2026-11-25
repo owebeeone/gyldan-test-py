@@ -79,6 +79,8 @@ def _merge(child, keys, *, parent=None):
                     view, tx.base, slot, all_fields=keys is AllKeysEnum.ALL
                 )
             ]
+            named = frozenset(selected) if keys is not AllKeysEnum.ALL else frozenset()
+            named_owners = {slot.record_id for slot in named}
             created = {}
             edits = {}
             visited = set()
@@ -100,9 +102,14 @@ def _merge(child, keys, *, parent=None):
                 created[identity] = concept
                 # Copy all fields for an instance newly entering the parent;
                 # existing instances receive only selected fields below.
+                selected_only = identity in named_owners and migration.managed(
+                    view, tx.base, concept
+                )
                 for slot in _slots(view):
-                    if slot.record_id == identity and not migration.internal_slot(
-                        view, slot
+                    if (
+                        slot.record_id == identity
+                        and (not selected_only or slot in named)
+                        and not migration.internal_slot(view, slot)
                     ):
                         value = _raw(view, slot)
                         if value is not _ABSENT:
@@ -123,6 +130,9 @@ def _merge(child, keys, *, parent=None):
                     if _identity(tx.base, slot.record_id, tx) is not _ABSENT:
                         edits[slot] = _DELETED
                     else:
+                        actual = _identity(view, slot.record_id)
+                        if slot in named and migration.managed(view, (), actual):
+                            include(slot.record_id)
                         missing.append(slot)
                     continue
                 include(slot.record_id)
@@ -170,7 +180,7 @@ def _merge(child, keys, *, parent=None):
                 if value is not _DELETED:
                     _validate_assignment(tx.base, slot, value, candidate)
             parent._tx = candidate
-            return parent.commit()
+            return parent._commit_guarded(held_units=acquired)
         except BaseException:
             if parent._tx is not None:
                 parent.rollback()

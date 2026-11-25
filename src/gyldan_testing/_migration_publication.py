@@ -159,7 +159,7 @@ def _reservation_ids(base, topology):
 
 
 @contextmanager
-def _reserve(handle, *, transfer=True, include_retained=True):
+def _reserve(handle, *, transfer=True, include_retained=True, held_units=()):
     owner = handle._storage._session.owner
     while True:
         with owner.lock:
@@ -171,7 +171,7 @@ def _reserve(handle, *, transfer=True, include_retained=True):
         reserved = []
         try:
             for unit in units:
-                if unit is handle._unit:
+                if unit is handle._unit or unit in held_units:
                     continue
                 if not unit.writer.acquire(blocking=False):
                     raise WriterBusy("writer_busy")
@@ -549,7 +549,7 @@ def _keeps_created_receipts(tx):
 
 
 @contextmanager
-def guard_direct_schema(handle, tx):
+def guard_direct_schema(handle, tx, *, held_units=()):
     if tx.migration is not None or (
         ROOT_CONCEPT_ID not in tx.created.values()
         and not any(
@@ -574,7 +574,9 @@ def guard_direct_schema(handle, tx):
         yield
         return
 
-    with _reserve(handle, transfer=False, include_retained=False):
+    with _reserve(
+        handle, transfer=False, include_retained=False, held_units=held_units
+    ):
         with owner.lock:
             base, views = _capture_views(handle, include_retained=False)
         if _version(base) != _version(tx.base):

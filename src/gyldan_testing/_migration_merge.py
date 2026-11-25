@@ -18,11 +18,11 @@ from ._migration_live import (
     ReadCapture,
     _compatible_tail,
     _graph_binding,
+    _receiving_source,
     stage_created,
 )
-from ._migration_publication import _protected_changes
 from ._migration_schema import _apply_detached, _field, _same_binding
-from .migrations import _capture_views, _slot_shape
+from .migrations import _origin_slot, _slot_shape
 from .queries import _descriptors
 from .schema import _definitions, _entries, _slot
 from .state import (
@@ -96,7 +96,7 @@ def _pin(child, parent, source, target, held):
             raise NotAcceptable("migration_conflict")
 
 
-def _reject_schema_changes(parent, source, candidate):
+def _check_schema_changes(source, candidate):
     target = candidate.base
     changed = {
         slot.record_id
@@ -111,26 +111,21 @@ def _reject_schema_changes(parent, source, candidate):
     )
     if not changed:
         return
-    for actual in _instances(source):
-        if _identity(source, actual) != metadata.C or not metadata.heads(
-            source, actual
-        ):
+    prospective = _apply_detached(
+        target, target[0][0], candidate.created, candidate.edits
+    )
+    for actual in _instances(prospective):
+        if _identity(target, actual) != metadata.C:
             continue
-        graph = _descriptors(source, (actual,))
-        relevant = changed.intersection(graph) or any(
-            prop.identity in changed
-            for concept in graph.values()
-            for prop in concept.properties
-        )
-        if relevant:
+        after = metadata.heads(prospective, actual)
+        if not after and not managed(source, target, actual):
+            continue
+        before = metadata.heads(target, actual)
+        if before != after or not _compatible_tail(
+            _descriptors(target, (actual,)).get(actual),
+            _descriptors(prospective, (actual,))[actual],
+        ):
             raise NotAcceptable("migration_conflict")
-    with parent._storage._session.owner.lock:
-        _, views = _capture_views(parent, include_retained=False)
-    if next(_protected_changes(candidate, views), None) is not None or any(
-        actual == metadata.C and metadata.heads(target, identity, candidate)
-        for identity, actual in candidate.created.items()
-    ):
-        raise NotAcceptable("migration_conflict")
 
 
 def _compatible_source(source, snapshot, record, actual):
@@ -159,15 +154,16 @@ def _selected_definitions(source, record, definitions, selected):
     for name, definition in definitions.items():
         scalar = _slot(record, name)
         keys = {_slot(record, name, key) for key, _ in _entries(source, record, name)}
+        has_scalar = _field(definition, "shape") not in ("list", "map")
         if keys:
-            complete = keys <= selected and (
-                _raw(source, scalar) is _ABSENT or scalar in selected
+            applicable = has_scalar and (
+                _origin_slot(source, scalar)[1] is not None
+                or definition.default is not None
+                or definition.required
             )
+            complete = keys <= selected and (not applicable or scalar in selected)
         else:
-            complete = scalar in selected and _field(definition, "shape") not in (
-                "list",
-                "map",
-            )
+            complete = has_scalar and scalar in selected
         if complete:
             allowed.add(definition.identity)
     return allowed
@@ -243,6 +239,40 @@ def _trial_writes(
     return writes
 
 
+def _owned_input_route(
+    capture, record, actual, slots, selected, from_path, to_path, prefix
+):
+    pending = capture._pending_path(record, actual)
+    if not pending:
+        return None
+    source = _receiving_source(capture.owner, capture.view, pending[0].source.anchor)
+    definitions = _definitions(source, actual)
+    inputs = {
+        definition
+        for step in pending
+        for definition in step.edge.proposal.input_definitions
+        if step.edge.proposal.script is not None
+    }
+    local = ["layer", capture.view[0][0].identity]
+    owned = any(
+        slot in selected
+        and (definition := definitions.get(slot.property_name)) is not None
+        and definition.identity in inputs
+        and _origin_slot(source, slot)[1] == local
+        and _origin_slot(source, slot) == _origin_slot(capture.view, slot)
+        for slot in slots
+    )
+    if not owned:
+        return None
+    if prefix != len(from_path):
+        raise NotAcceptable(
+            "migration_conflict"
+            if prefix < len(to_path)
+            else "migration_dependency_missing"
+        )
+    return source, to_path[len(from_path) - len(pending) :], definitions
+
+
 def _project_record(
     source, record, actual, slots, selected, child_capture, detached, *, all_fields
 ):
@@ -257,11 +287,25 @@ def _project_record(
             break
         prefix += 1
     from_tail, to_tail = from_path[prefix:], to_path[prefix:]
+    route = (
+        _owned_input_route(
+            child_capture, record, actual, slots, selected, from_path, to_path, prefix
+        )
+        if all_fields and from_path
+        else None
+    )
+    mapping_source, mapping_path, mapping_defs = route or (
+        source,
+        to_tail,
+        before,
+    )
     mapped = False
     direct = []
     for slot in slots:
         name = slot.property_name
-        original, receiving = before.get(name), after.get(name)
+        historical = route is not None and name in mapping_defs
+        original = mapping_defs[name] if historical else before.get(name)
+        receiving = after.get(name)
         if original is None:
             # A removed binding's raw history is neither an incoming value nor a deletion.
             if receiving is None:
@@ -271,47 +315,91 @@ def _project_record(
                     continue
             raise NotAcceptable("migration_dependency_missing")
         compatible = _same_binding(original, receiving)
+        outgoing = () if historical else from_tail
+        incoming = mapping_path if historical else to_tail
         forward_input = any(
             original.identity in step.edge.proposal.input_definitions
-            for step in to_tail
+            for step in incoming
         )
+        target_output = any(_changes(step, receiving) for step in incoming)
         if (
             not compatible
-            or any(_changes(step, original) for step in from_tail)
-            or any(_changes(step, receiving) for step in to_tail)
+            or any(_changes(step, original) for step in outgoing)
+            or target_output
             or forward_input
         ):
-            if from_tail and to_tail:
+            if outgoing and incoming:
                 raise NotAcceptable("migration_conflict")
-            if from_tail or not to_tail:
+            if outgoing or not incoming or route and not historical:
                 raise NotAcceptable("migration_dependency_missing")
             if not compatible:
                 incompatible.add(original.identity)
-            elif forward_input:
-                direct.append(slot)
+            elif forward_input and not target_output:
+                direct.append((slot, historical))
             mapped = True
             continue
-        direct.append(slot)
-    if (mapped and from_path) or any(
-        _changes(step, before[slot.property_name])
-        for step in from_path
-        for slot in direct
+        direct.append((slot, historical))
+    if route is None and (
+        mapped
+        and from_path
+        or any(
+            _changes(step, before[slot.property_name])
+            for step in from_path
+            for slot, _ in direct
+        )
     ):
         pending = child_capture.inspect(record, actual)
         if pending is not None:
             source = _apply_detached(source, source[0][0], {}, pending.edits)
-    for slot in direct:
-        value = _raw(source, slot)
+    for slot, historical in direct:
+        value = _raw(mapping_source if historical else source, slot)
         writes[slot] = _DELETED if value is _ABSENT else value
     if mapped:
         converted = _trial_writes(
-            detached, record, actual, source, to_tail, before, selected, incompatible
+            detached,
+            record,
+            actual,
+            mapping_source if route else source,
+            mapping_path,
+            mapping_defs,
+            selected,
+            incompatible,
         )
         for slot, value in converted.items():
             if slot in writes and writes[slot] != value:
                 raise NotAcceptable("migration_conflict")
             writes[slot] = value
     return writes
+
+
+def _prune_selected(created, edits, selected):
+    selected_owners = {slot.record_id for slot in selected}
+    roots = {
+        slot.record_id
+        for slot in edits
+        if slot.record_id not in created or slot.record_id in selected_owners
+    }
+    references = defaultdict(set)
+    for slot, value in edits.items():
+        if (
+            value is not _DELETED
+            and value.property_type is PropertyType.CONCEPT_INSTANCE
+            and value.value in created
+        ):
+            references[slot.record_id].add(value.value)
+    for record, actual in created.items():
+        if actual in created:
+            references[record].add(actual)
+    pending, reachable = list(roots), set()
+    while pending:
+        record = pending.pop()
+        if record not in reachable:
+            reachable.add(record)
+            pending.extend(references[record])
+    return (
+        {record: actual for record, actual in created.items() if record in reachable},
+        {slot: value for slot, value in edits.items() if slot.record_id in reachable},
+    )
 
 
 def project(child, parent, source, candidate, selected, held, *, all_fields):
@@ -321,7 +409,7 @@ def project(child, parent, source, candidate, selected, held, *, all_fields):
         and _identity(target, metadata.MIGRATION) is _ABSENT
     ):
         return candidate
-    _reject_schema_changes(parent, source, candidate)
+    _check_schema_changes(source, candidate)
     selected = frozenset(selected)
     edits = dict(candidate.edits)
     affected = defaultdict(dict)
@@ -367,7 +455,11 @@ def project(child, parent, source, candidate, selected, held, *, all_fields):
         except SchemaChanged as error:
             raise NotAcceptable("migration_conflict") from error
         if record in created:
-            edits.update(projected)
+            edits.update(
+                (slot, value)
+                for slot, value in projected.items()
+                if value is not _DELETED
+            )
         elif projected:
             logical = receiver.inspect(record, actual)
             for slot, value in projected.items():
@@ -377,8 +469,11 @@ def project(child, parent, source, candidate, selected, held, *, all_fields):
                     edits[slot] = value
                     changed.add(record)
 
+    entries = candidate.created
+    if not all_fields:
+        entries, edits = _prune_selected(entries, edits, selected)
     pending = receiver.attach_inspected(tx, sorted(changed))
-    candidate = parent._stage(created=candidate.created, edits=edits)
+    candidate = parent._stage(created=entries, edits=edits)
     if pending is not tx:
         candidate = replace_with_baseline(candidate, pending)
     for slot, value in edits.items():
@@ -397,7 +492,7 @@ def project(child, parent, source, candidate, selected, held, *, all_fields):
             elif kind is not PropertyType.UNKNOWN and value.property_type is not kind:
                 raise NotAcceptable("property_type_mismatch")
     for record, actual in created.items():
-        if not metadata.heads(target, actual, candidate):
+        if record not in entries or not metadata.heads(target, actual, candidate):
             continue
         for definition in _definitions(target, actual, candidate).values():
             if (
