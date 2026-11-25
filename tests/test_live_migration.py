@@ -1,0 +1,765 @@
+from dataclasses import replace
+from hashlib import sha256
+from uuid import uuid4
+
+import pytest
+from gyldan_core import (
+    Condition,
+    HandleEnum,
+    LayerChange,
+    Look,
+    MigrationFailed,
+    NotAllowed,
+    PropertyDescriptor,
+    SchemaChanged,
+    Version,
+)
+from gyldan_core import (
+    PropertyType as T,
+)
+from gyldan_core import (
+    PropertyValue as V,
+)
+from gyldan_core import (
+    Test as Predicate,
+)
+from gyldan_core.graph import Rule, Scan, Selection, advance, evaluate, evaluate_tracked
+from gyldan_core.migrations import (
+    MigrationMode,
+    MigrationProposal,
+    PythonMigrationScript,
+    TransactionOrigin,
+    canonical_json,
+    encode_graph,
+    encode_version,
+)
+from gyldan_testing import MemoryCatalog
+from gyldan_testing import _migration_metadata as metadata
+from gyldan_testing.schema import _slot
+
+_MANIFEST = canonical_json(
+    {
+        "cache_tag": "reference",
+        "environment_digest": "0" * 64,
+        "implementation": "fixture",
+        "modules": [],
+        "python_version": "3",
+        "runner": "gyldan.python_migration.v1",
+    }
+).decode()
+
+
+class Runner:
+    def __init__(self):
+        self.calls = []
+        self.converters = {}
+
+    def runtime_manifest(self):
+        return _MANIFEST
+
+    def invoke(self, invocation, old, new):
+        self.calls.append(invocation)
+        assert (
+            old is not new
+            and old.uuid == new.uuid
+            and old.concept_uuid == new.concept_uuid
+        )
+        self.converters[invocation.script.class_name](old, new)
+
+
+def number(value):
+    return V(value, T.NUMBER)
+
+
+def _world():
+    catalog = MemoryCatalog()
+    storage = catalog.create("reference")
+    root = storage.get_handle("root")
+    runner = Runner()
+    root.set_migration_runner(runner)
+    root.start_transaction()
+    root.install_migrations()
+    subject = root.get_concept("concept").get_concept_builder("Run").build()
+    schema = root.get_instance(subject)
+    schema.define_property("seconds", T.NUMBER, False)
+    schema.define_property("title", T.STRING, False)
+    identities = []
+    for seconds in (125, 187):
+        record = schema.create_instance()
+        item = root.get_instance(record)
+        item.set_property("seconds", number(seconds))
+        item.set_property("title", metadata.text("original"))
+        identities.append(record)
+    root.commit()
+    return catalog, root, subject, identities, runner
+
+
+def _proposal(handle, subject, name, *, add, drop=(), depends_on=()):
+    source = handle.schema(subject)[subject]
+    additions = tuple(
+        PropertyDescriptor(str(uuid4()), field, T.NUMBER, True, None) for field in add
+    )
+    graph = (
+        replace(
+            source,
+            properties=(
+                *(field for field in source.properties if field.name not in drop),
+                *additions,
+            ),
+        ),
+    )
+    class_name = name.capitalize()
+    body = f"class {class_name}:\n    pass\n"
+    script = PythonMigrationScript(
+        body, class_name, _MANIFEST, sha256(body.encode()).digest()
+    )
+    return MigrationProposal(subject, name, graph, script, depends_on)
+
+
+def _advance(version, owner):
+    return Version(
+        tuple(
+            LayerChange(
+                layer.handle_uuid, layer.change_number + (layer.handle_uuid == owner)
+            )
+            for layer in version.layers
+        )
+    )
+
+
+def _publish_fixture(handle, proposal):
+    """Seed ordinary committed migration records without a public staging API."""
+    prepared = handle.prepare_schema_change(proposal)
+    publisher = handle._unit.identity
+    own = next(
+        binding for binding in prepared._bindings if binding.unit is handle._unit
+    )
+    old, projected = own.source[0][1], own.target[0][1]
+    created = {
+        identity: kind
+        for identity, kind in projected.created.items()
+        if identity not in old.created
+    }
+    edits = {
+        slot: events[-1][1]
+        for slot, events in projected.slots.items()
+        if old.slots.get(slot) != events
+    }
+    migration = prepared._migration
+
+    def add(identity, kind, fields):
+        created[identity] = kind
+        edits.update({_slot(identity, name): value for name, value in fields.items()})
+
+    def schema(snapshot, version):
+        add(
+            snapshot.id,
+            metadata.SCHEMA,
+            {
+                "format": metadata.text("gyldan.migration_schema.v1"),
+                "concept": metadata.reference(proposal.subject_concept),
+                "view": metadata.json_text(encode_version(version)),
+                "graph": metadata.json_text(encode_graph(snapshot.graph)),
+                "digest": metadata.text(snapshot.digest.hex()),
+            },
+        )
+
+    for binding in prepared._bindings:
+        old_snapshot, new_snapshot = binding.source_schema, binding.target_schema
+        schema(old_snapshot, old_snapshot.anchor)
+        if not binding.retained_cow:
+            schema(new_snapshot, _advance(new_snapshot.anchor, publisher))
+        owner_id = binding.unit.identity
+        bind_id = str(uuid4())
+        edits[_slot(migration, "bindings", owner_id)] = metadata.reference(bind_id)
+        add(
+            bind_id,
+            metadata.BINDING,
+            {
+                "format": metadata.text("gyldan.migration_binding.v1"),
+                "migration": metadata.reference(migration),
+                "handle_uuid": metadata.text(owner_id),
+                "source_schema": metadata.reference(old_snapshot.id),
+                "target_schema": metadata.reference(new_snapshot.id),
+                "source_version": metadata.json_text(
+                    encode_version(old_snapshot.anchor)
+                ),
+                "role": metadata.text(
+                    "publisher"
+                    if owner_id == publisher
+                    else "cow_retained"
+                    if binding.retained_cow
+                    else "overlay"
+                ),
+                "closed": V(binding.unit.closed, T.BOOLEAN),
+                "topology_digest": metadata.text(prepared.topology_digest.hex()),
+                "scan_digest": metadata.text("0" * 64),
+            },
+        )
+    script = proposal.script
+    add(
+        migration,
+        metadata.MIGRATION,
+        {
+            "format": metadata.text("gyldan.migration.v1"),
+            "name": metadata.text(proposal.name),
+            "concept": metadata.reference(proposal.subject_concept),
+            "source_schema": metadata.reference(own.source_schema.id),
+            "target_schema": metadata.reference(own.target_schema.id),
+            "kind": metadata.text("python"),
+            "python_source": metadata.text(script.source),
+            "python_class": metadata.text(script.class_name),
+            "source_digest": metadata.text(script.source_digest.hex()),
+            "runtime_manifest": metadata.text(script.runtime_manifest),
+            "input_definitions": metadata.json_text(list(proposal.input_definitions)),
+            "output_definitions": metadata.json_text(list(proposal.output_definitions)),
+            "validator_policy": metadata.text(proposal.validator_policy.value),
+            "assessment_digest": metadata.text(prepared.proposal_digest.hex()),
+        },
+    )
+    for dependency in proposal.depends_on:
+        edits[_slot(migration, "depends_on", dependency)] = metadata.reference(
+            dependency
+        )
+    edits[_slot(proposal.subject_concept, "migration_head")] = metadata.reference(
+        migration
+    )
+    handle.start_transaction()
+    handle._storage._session.owner.used.update(created)
+    handle._tx = handle._stage(created=created, edits=edits)
+    handle.commit()
+    return migration
+
+
+def _split(old, new):
+    assert old.get("minutes") is None and new.get("seconds") is None
+    minutes, remainder = divmod(old.get("seconds").value, 60)
+    new.set("minutes", number(minutes))
+    new.set("remainder", number(remainder))
+
+
+def test_implicit_adoption_commit_rollback_and_historical_memo():
+    _, root, subject, records, runner = _world()
+    first, second = records
+    prior = root.snapshot(committed=True)
+    alias = root.get_instance(first)
+    assert root.transaction_info() is None
+    runner.converters["Split"] = _split
+    transition = _publish_fixture(
+        root,
+        _proposal(
+            root, subject, "split", add=("minutes", "remainder"), drop=("seconds",)
+        ),
+    )
+    after = root.get_version()
+    assert root.describe_instance(first).migration_aware
+    assert root.transaction_info() is None
+    assert alias.get_property("minutes") == number(2)
+    pending = root.transaction_info()
+    assert (
+        pending.origin is TransactionOrigin.MIGRATION_READ
+        and pending.logical_revision == 0
+    )
+    assert runner.calls[-1].transaction == pending.attempt
+    assert root.get_instance(second).get_property("remainder") == number(7)
+    assert root.transaction_info() == pending
+    root.start_transaction()
+    assert root.transaction_info() == replace(
+        pending, origin=TransactionOrigin.EXPLICIT_USER
+    )
+    assert not root.ensure_migrated(first)
+    root.rollback()
+    assert root.get_version() == after and root.transaction_info() is None
+    assert prior.get_instance(first).get_property("seconds") == number(125)
+    fixed = root.at(after)
+    assert fixed.get_instance(first).get_property("minutes") == number(2)
+    size = len(runner.calls)
+    assert fixed.get_instance(first).get_property("remainder") == number(5)
+    assert (
+        len(runner.calls) == size and runner.calls[-1].mode is MigrationMode.HISTORICAL
+    )
+    assert not fixed.in_transaction()
+    assert alias.get_property("minutes") == number(2)
+    root.commit()
+    runner.calls.clear()
+    assert alias.get_property("remainder") == number(5)
+    assert not runner.calls and not root.in_transaction()
+    applied = root._unit.envelope.current.stores
+    assert any(key[0] == "migration_applied" for key in applied)
+    assert root.get_instance(subject).get_property(
+        "migration_head"
+    ) == metadata.reference(transition)
+
+
+def test_incompatible_schema_tail_is_named_and_does_not_attach():
+    _, root, subject, records, runner = _world()
+    runner.converters["Split"] = _split
+    _publish_fixture(
+        root,
+        _proposal(
+            root, subject, "split", add=("minutes", "remainder"), drop=("seconds",)
+        ),
+    )
+    root.start_transaction()
+    root.get_instance(subject).define_property("title", T.STRING, True)
+    pending = root.transaction_info()
+    with pytest.raises(SchemaChanged, match="schema_changed"):
+        root.ensure_migrated(records[0])
+    assert root.transaction_info() == pending
+    assert not root._tx.materialized
+    root.rollback()
+
+
+def test_chain_claims_final_writes_and_discards_a_late_failure():
+    _, root, subject, records, runner = _world()
+    first, second = records
+    runner.converters["Split"] = _split
+    split = _publish_fixture(
+        root,
+        _proposal(
+            root, subject, "split", add=("minutes", "remainder"), drop=("seconds",)
+        ),
+    )
+    fail = True
+
+    def combine(old, new):
+        assert old.get("seconds") is None and old.get("minutes") is not None
+        if fail:
+            raise ValueError("late failure")
+        new.set(
+            "duration",
+            number(old.get("minutes").value * 60 + old.get("remainder").value),
+        )
+
+    runner.converters["Combine"] = combine
+    proposal = _proposal(
+        root,
+        subject,
+        "combine",
+        add=("duration",),
+        drop=("minutes", "remainder"),
+        depends_on=(split,),
+    )
+    fail = False
+    staged_base = root.get_version()
+    trial = root.check_migrations(
+        root.prepare_schema_change(proposal), lambda row: True
+    )
+    assert (
+        trial.eligible
+        and root.get_version() == staged_base
+        and not root.in_transaction()
+    )
+    fail = True
+    final = _publish_fixture(root, proposal)
+    version = root.get_version()
+    with pytest.raises(MigrationFailed) as error:
+        root.get_instance(first)
+    assert error.value.migration_uuid == final
+    assert isinstance(error.value.__cause__, ValueError)
+    assert not root.in_transaction() and root.get_version() == version
+    assert not any(
+        key[0] == "migration_applied" for key in root._unit.envelope.current.stores
+    )
+    fail = False
+    assert root.get_instance(second).get_property("duration") == number(187)
+    assert [call.migration for call in runner.calls[-2:]] == [split, final]
+    assert len({call.transaction for call in runner.calls[-2:]}) == 1
+    assert root.get_instance(second).get_property_or("minutes") is None
+    root.commit()
+    assert root.get_instance(second).get_property("duration") == number(187)
+
+
+def test_overlay_persists_equal_output_and_keeps_untouched_inheritance():
+    catalog, root, subject, records, runner = _world()
+    record = records[0]
+    overlay = root.create_handle(HandleEnum.OVERLAY)
+    retained = root.create_handle(HandleEnum.COW)
+    overlay.start_transaction()
+    overlay.get_instance(record).set_property("seconds", number(131))
+    overlay.commit()
+    seen = number(2)
+
+    def fixed_result(old, new):
+        new.set("minutes", seen)
+
+    runner.converters["Change"] = fixed_result
+    _publish_fixture(
+        root, _proposal(root, subject, "change", add=("minutes",), drop=("seconds",))
+    )
+    assert root.get_instance(record).get_property("minutes") == number(2)
+    root.commit()
+    assert overlay.get_instance(record).get_property("minutes") == number(2)
+    assert runner.calls[-1].handle == overlay.get_version().layers[0].handle_uuid
+    overlay.commit()
+    assert retained.get_instance(record).get_property("seconds") == number(125)
+    root.start_transaction()
+    parent = root.get_instance(record)
+    parent.set_property("minutes", number(9))
+    parent.set_property("title", metadata.text("later"))
+    root.commit()
+    seen = number(20)
+    before = len(runner.calls)
+    reopened = catalog.open(name="reference").get_handle("root")
+    child = next(
+        handle for handle in reopened.iterator() if handle.get_id() == overlay.get_id()
+    )
+    assert child.get_instance(record).get_property("minutes") == number(2)
+    assert child.get_instance(record).get_property("title") == metadata.text("later")
+    assert not child.in_transaction() and len(runner.calls) == before
+    root.start_transaction()
+    root.get_instance(record).remove_property("minutes")
+    root.commit()
+    assert child.get_instance(record).get_property("minutes") == number(2)
+
+
+def test_query_captures_conversion_and_does_not_overwrite_a_later_edit():
+    _, root, subject, records, runner = _world()
+    first, second = records
+    runner.converters["Split"] = _split
+    _publish_fixture(
+        root,
+        _proposal(
+            root, subject, "split", add=("minutes", "remainder"), drop=("seconds",)
+        ),
+    )
+    root.start_transaction()
+    cursor = root.find(
+        subject, Condition.leaf("minutes", Predicate.one_of((number(2),)))
+    )
+    rows = iter(cursor)
+    first_row = next(rows)
+    assert first_row.get_instance_id() == first
+    assert cursor.metadata(first_row).migration_aware
+    assert len(runner.calls) == 1
+    second_item = root.get_instance(second)
+    second_item.set_property("minutes", number(2))
+    assert list(rows) == []
+    assert len(runner.calls) == 2
+    assert second_item.get_property("minutes") == number(2)
+    root.commit()
+    assert root.get_instance(first).get_property("minutes") == number(2)
+    assert root.get_instance(second).get_property("minutes") == number(2)
+    assert not root.in_transaction()
+
+
+def test_lens_advance_sees_schema_only_change_and_live_projection_stages_matches():
+    _, root, subject, records, runner = _world()
+    first, second = records
+    selection = Selection(
+        (
+            Rule(
+                "matching",
+                Scan("Run", Condition.leaf("minutes", Predicate.one_of((number(2),)))),
+            ),
+        )
+    )
+    tracked = evaluate_tracked(root, selection)
+    assert not tracked.result.records and not root.in_transaction()
+    runner.converters["Split"] = _split
+    _publish_fixture(
+        root,
+        _proposal(
+            root, subject, "split", add=("minutes", "remainder"), drop=("seconds",)
+        ),
+    )
+    advanced = advance(root, tracked)
+    assert set(advanced.delta.added) == {first}
+    assert advanced.tracked.result.records[first].values["minutes"] == number(2)
+    assert all(call.mode is MigrationMode.HISTORICAL for call in runner.calls)
+    assert not root.in_transaction()
+    live = evaluate(root, selection)
+    assert live == advanced.tracked.result
+    assert root.transaction_info().origin is TransactionOrigin.MIGRATION_READ
+    live_calls = [call for call in runner.calls if call.mode is MigrationMode.LIVE]
+    assert {call.record for call in live_calls} == {first, second}
+    assert len({call.transaction for call in live_calls}) == 1
+    root.rollback()
+
+
+def test_stale_idle_cursor_cannot_open_a_writer_at_a_later_overlay_capture():
+    _, root, subject, records, runner = _world()
+    record = records[0]
+    overlay = root.create_handle(HandleEnum.OVERLAY)
+    runner.converters["Split"] = _split
+    _publish_fixture(
+        root,
+        _proposal(
+            root, subject, "split", add=("minutes", "remainder"), drop=("seconds",)
+        ),
+    )
+    cursor = overlay.instances_of(subject)
+    root.start_transaction()
+    root.get_instance(record).set_property("title", metadata.text("newer"))
+    root.commit()
+    with pytest.raises(NotAllowed, match="migration_capture_changed"):
+        next(iter(cursor))
+    assert not overlay.in_transaction()
+
+
+def test_records_created_after_transition_get_a_current_epoch_receipt():
+    _, root, subject, _, runner = _world()
+    runner.converters["Split"] = _split
+    _publish_fixture(
+        root,
+        _proposal(
+            root, subject, "split", add=("minutes", "remainder"), drop=("seconds",)
+        ),
+    )
+    root.start_transaction()
+    specification = root.get_instance(subject).get_concept_builder("")
+    specification.set_property("minutes", number(4))
+    specification.set_property("remainder", number(9))
+    record = specification.build()
+    assert root.get_instance(record).get_property("minutes") == number(4)
+    assert not root.ensure_migrated(record)
+    root.commit()
+    assert root.get_instance(record).get_property("remainder") == number(9)
+    assert not runner.calls and not root.in_transaction()
+
+
+def test_create_under_a_pending_derived_class_after_parent_migration():
+    _, root, subject, _, runner = _world()
+    runner.converters["Split"] = _split
+    _publish_fixture(
+        root,
+        _proposal(
+            root, subject, "split", add=("minutes", "remainder"), drop=("seconds",)
+        ),
+    )
+    root.start_transaction()
+    schema = root.get_concept("concept").get_concept_builder("DerivedRun")
+    schema.set_keyed_property("extends", subject, metadata.reference(subject))
+    derived = schema.build()
+    record = root.get_instance(derived).get_concept_builder("")
+    record.set_property("minutes", number(4))
+    record.set_property("remainder", number(2))
+    identity = record.build()
+    assert root.get_instance(identity).get_property("minutes") == number(4)
+    root.commit()
+    instance = root.get_instance(identity)
+    assert instance.get_concept_id() == derived
+    assert instance.get_property("remainder") == number(2)
+    assert not root.in_transaction() and not runner.calls
+
+
+def test_reference_reads_exact_detached_prefix_and_finish_as_one_batch():
+    _, root, subject, records, runner = _world()
+    first, second = records
+
+    def split(old, new):
+        _split(old, new)
+        if old.uuid == first:
+            peer = new.reference(second)
+            assert peer.get("minutes") == number(3)
+            assert peer.get("duration") is None
+
+    runner.converters["Split"] = split
+    start = _publish_fixture(
+        root,
+        _proposal(
+            root, subject, "split", add=("minutes", "remainder"), drop=("seconds",)
+        ),
+    )
+    fail = True
+
+    def combine(old, new):
+        if old.uuid == second:
+            assert old.reference(first).get("minutes") == number(2)
+            if fail:
+                raise ValueError("dependent conversion failed")
+        new.set(
+            "duration",
+            number(old.get("minutes").value * 60 + old.get("remainder").value),
+        )
+
+    runner.converters["Combine"] = combine
+    end = _publish_fixture(
+        root,
+        _proposal(
+            root,
+            subject,
+            "combine",
+            add=("duration",),
+            drop=("minutes", "remainder"),
+            depends_on=(start,),
+        ),
+    )
+    with pytest.raises(MigrationFailed) as error:
+        root.get_instance(first)
+    assert error.value.record_uuid == second
+    assert not root.in_transaction()
+    assert not any(
+        key[0] == "migration_applied" for key in root._unit.envelope.current.stores
+    )
+    fail = False
+    runner.calls.clear()
+    assert root.get_instance(first).get_property("duration") == number(125)
+    assert [(call.record, call.migration) for call in runner.calls] == [
+        (first, start),
+        (second, start),
+        (first, end),
+        (second, end),
+    ]
+    assert root.get_instance(second).get_property("duration") == number(187)
+    assert len(runner.calls) == 4
+    root.commit()
+
+
+def test_overlay_born_after_publication_derives_the_record_source():
+    _, root, subject, records, runner = _world()
+    record = records[0]
+    runner.converters["Split"] = _split
+    _publish_fixture(
+        root,
+        _proposal(
+            root, subject, "split", add=("minutes", "remainder"), drop=("seconds",)
+        ),
+    )
+    child = root.create_handle(HandleEnum.OVERLAY)
+    before = child.get_version()
+    assert child.get_instance(record).get_property("minutes") == number(2)
+    assert runner.calls[-1].source_capture.version.layers[0] == before.layers[0]
+    assert not root.in_transaction()
+    child.commit()
+    baseline = len(runner.calls)
+    assert child.get_instance(record).get_property("remainder") == number(5)
+    assert not child.in_transaction() and len(runner.calls) == baseline
+
+
+def test_dropped_and_rebound_map_name_masks_obsolete_keys_across_steps():
+    _, root, subject, records, runner = _world()
+    record = records[0]
+    root.start_transaction()
+    schema = root.get_instance(subject)
+    original = schema.define_property("segments", T.STRING, False)
+    root.get_instance(original).set_property("shape", metadata.text("map"))
+    root.get_instance(record).set_keyed_property(
+        "segments", "old", metadata.text("legacy")
+    )
+    root.commit()
+    earlier = root.snapshot(committed=True)
+    runner.converters["Drop"] = lambda old, new: None
+    drop = _publish_fixture(
+        root, _proposal(root, subject, "drop", add=(), drop=("segments",))
+    )
+    target = PropertyDescriptor(
+        str(uuid4()),
+        "segments",
+        T.NUMBER,
+        False,
+        None,
+        (("shape", metadata.text("map")),),
+    )
+    proposal = _proposal(root, subject, "restore", add=(), depends_on=(drop,))
+    (descriptor,) = proposal.target_graph
+    proposal = replace(
+        proposal,
+        target_graph=(
+            replace(descriptor, properties=(*descriptor.properties, target)),
+        ),
+    )
+
+    def restore(old, new):
+        assert old.get("segments", "old") is None
+        assert new.keys("segments") == ()
+        new.set("segments", number(7), "new")
+
+    runner.converters["Restore"] = restore
+    _publish_fixture(root, proposal)
+    matching = Condition.leaf(
+        "segments", Look.entry("new"), Predicate.one_of((number(7),))
+    )
+    obsolete = Condition.leaf("segments", Look.entry("old"), Predicate.exists())
+    assert {row.get_instance_id() for row in root.find(subject, matching)} == set(
+        records
+    )
+    assert not list(root.find(subject, obsolete))
+    assert [
+        key.value for key in root.get_instance(record).get_property_keys("segments")
+    ] == ["new"]
+    root.rollback()
+    assert not root.in_transaction()
+    fixed = root.snapshot(committed=True)
+    assert not list(fixed.find(subject, obsolete))
+    assert [
+        key.value for key in fixed.get_instance(record).get_property_keys("segments")
+    ] == ["new"]
+    assert earlier.get_instance(record).get_keyed_property(
+        "segments", "old"
+    ) == metadata.text("legacy")
+    assert {row.get_instance_id() for row in root.find(subject, matching)} == set(
+        records
+    )
+    root.commit()
+    assert not list(root.find(subject, obsolete)) and not root.in_transaction()
+
+
+def test_implicit_conversion_prechecks_runtime_before_opening_a_writer():
+    _, root, subject, records, runner = _world()
+    runner.converters["Split"] = _split
+    _publish_fixture(
+        root,
+        _proposal(
+            root, subject, "split", add=("minutes", "remainder"), drop=("seconds",)
+        ),
+    )
+    runner.runtime_manifest = lambda: "{}"
+    before = dict(root._storage._session.owner.attempts)
+    with pytest.raises(NotAllowed, match="migration_runtime_mismatch"):
+        root.get_instance(records[0])
+    assert root._storage._session.owner.attempts == before
+    assert not root.in_transaction() and not runner.calls
+
+
+def test_fixed_pending_capture_is_transient_and_live_cancellation_preserves_prior_batch():
+    _, root, subject, records, runner = _world()
+    first, second = records
+
+    def split(old, new):
+        _split(old, new)
+        if old.uuid == second:
+            raise KeyboardInterrupt
+
+    runner.converters["Split"] = split
+    _publish_fixture(
+        root,
+        _proposal(
+            root, subject, "split", add=("minutes", "remainder"), drop=("seconds",)
+        ),
+    )
+    root.start_transaction()
+    original = root.transaction_info()
+    snapshot = root.snapshot()
+    assert snapshot.get_instance(first).get_property("minutes") == number(2)
+    assert runner.calls[-1].mode is MigrationMode.HISTORICAL
+    assert runner.calls[-1].transaction is None and not root._tx.materialized
+    assert root.ensure_migrated(first)
+    with pytest.raises(KeyboardInterrupt):
+        root.ensure_migrated(second)
+    assert root.transaction_info() == original
+    assert root.get_instance(first).get_property("remainder") == number(5)
+    assert len(root._tx.materialized) == 1
+    root.commit()
+    assert not root.in_transaction()
+
+
+def test_read_only_cursor_and_closed_overlay_transient_conversion():
+    catalog, root, subject, records, runner = _world()
+    record = records[0]
+    overlay = root.create_handle(HandleEnum.OVERLAY)
+    runner.converters["Split"] = _split
+    _publish_fixture(
+        root,
+        _proposal(
+            root, subject, "split", add=("minutes", "remainder"), drop=("seconds",)
+        ),
+    )
+    read_only = catalog.open(name="reference", read_only=True).get_handle("root")
+    with pytest.raises(NotAllowed, match="migration_requires_write"):
+        read_only.get_instance(record)
+    assert not read_only.in_transaction()
+    overlay.close()
+    assert overlay.get_instance(record).get_property("minutes") == number(2)
+    assert runner.calls[-1].mode is MigrationMode.HISTORICAL
+    assert not overlay.in_transaction()

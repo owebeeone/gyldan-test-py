@@ -23,6 +23,7 @@ from gyldan_core._property_validator import property_validator_json
 from gyldan_core.migrations import reject_migration_reentry
 from gyldan_core.values import _text
 
+from . import _migration_metadata as migration_metadata
 from .schema import (
     _definition,
     _definitions,
@@ -91,9 +92,7 @@ class _Instance(ConceptInstance):
         from .schema import _entries
 
         _text(property_name)
-        view, tx = self._handle._read()
-        if _identity(view, self._identity, tx) is _ABSENT:
-            raise NotThere("instance")
+        view, tx = self._handle._read_record(self._identity)
         return tuple(
             sorted(
                 QueryKey(key)
@@ -133,6 +132,9 @@ class _Instance(ConceptInstance):
             raise NotAcceptable("invalid_definition")
         handle = self._handle
         tx = handle._writing()
+        migration_metadata.guard_slot(
+            tx.base, tx, _slot(self._identity, "properties", name)
+        )
         own = _own_definitions(tx.base, self._identity, tx)
         validator_document = property_validator_json(validator, property_type, default)
         identity = (
@@ -171,6 +173,9 @@ class _Instance(ConceptInstance):
         tx = self._handle._writing()
         _require_concept(tx.base, self._identity, tx)
         definition = _definition(tx.base, property_id, tx)
+        migration_metadata.guard_slot(
+            tx.base, tx, _slot(self._identity, "properties", definition.name)
+        )
         candidate = self._handle._stage(
             edits={
                 _slot(self._identity, "properties", definition.name): V(
@@ -193,9 +198,7 @@ class _Instance(ConceptInstance):
 
     def get_property_or(self, property_name, default=None):
         slot = _slot(self._identity, property_name)
-        view, tx = self._handle._read()
-        if _identity(view, self._identity, tx) is _ABSENT:
-            raise NotThere("instance")
+        view, tx = self._handle._read_record(self._identity)
         value = _raw(view, slot, tx)
         return default if value is _ABSENT else value
 
@@ -205,7 +208,7 @@ class _Instance(ConceptInstance):
         if isinstance(property_instance_id, QueryKey):
             property_instance_id = property_instance_id.value
         slot = _slot(self._identity, property_name, property_instance_id)
-        view, tx = self._handle._read()
+        view, tx = self._handle._read_record(self._identity)
         concept = _identity(view, self._identity, tx)
         if concept is _ABSENT:
             raise NotThere("instance")
@@ -266,10 +269,13 @@ class _Builder(ConceptBuilder):
         self._values[slot] = value
 
     def build(self):
+        from ._migration_live import stage_created
+
         self._check()
         tx = self._handle._writing()
         _text(self._name)
         _require_concept(tx.base, self._concept, tx)
+        migration_metadata.guard_creation(self._concept)
         identity = self._handle._storage._session.owner.allocate()
         values = {
             _slot(identity, slot.property_name, slot.property_instance_id): value
@@ -281,6 +287,8 @@ class _Builder(ConceptBuilder):
         for slot, value in values.items():
             _validate_assignment(tx.base, slot, value, candidate)
         _validate_topology(tx.base, candidate)
-        self._handle._tx = candidate
+        self._handle._tx = stage_created(
+            self._handle, candidate, identity, self._concept
+        )
         self._built = True
         return identity

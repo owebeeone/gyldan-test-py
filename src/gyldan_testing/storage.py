@@ -33,6 +33,7 @@ from gyldan_core.migrations import (
 )
 from gyldan_core.values import _key, _text, _uuid
 
+from . import _migration_metadata as migration_metadata
 from .history import _append
 from .schema import (
     _bootstrap,
@@ -68,6 +69,7 @@ class MemoryStorage(StorageIf):
         self._session = _Session(_Owner(ids or (lambda: str(uuid4()))))
         created, _ = _bootstrap()
         self._session.owner.reserved.update(created)
+        self._session.owner.reserved.update(migration_metadata.RESERVED_IDS)
         owner = self._session.owner
         if database_id is None:
             owner.database_uuid = owner.allocate()
@@ -191,6 +193,8 @@ class _Handle(Handle):
         self._migration_runner = migration_runner
         self._migration_issuer = object()
         self._migration_prepared = WeakValueDictionary()
+        self._transient_capture = None
+        self._graph_capture = None
 
     def _check(self, *, mutable=False):
         if mutable:
@@ -201,6 +205,8 @@ class _Handle(Handle):
 
     def _read(self):
         self._check()
+        if self._graph_capture is not None:
+            return self._graph_capture.view, self._graph_capture.tx
         with self._storage._session.owner.lock:
             if self._tx is not None:
                 return self._tx.base, self._tx
@@ -215,6 +221,27 @@ class _Handle(Handle):
         if self._tx is None:
             raise NotAllowed("no_transaction")
         return self._tx
+
+    def _read_capture(self):
+        from ._migration_live import ReadCapture
+
+        if self._graph_capture is not None:
+            return self._graph_capture
+        view, tx = self._read()
+        if (
+            self._fixed is None
+            and not self._unit.closed
+            and not self._storage._session.stale
+        ):
+            return ReadCapture(self, view, tx)
+        capture = self._transient_capture
+        if capture is None or capture.version != _version(view) or capture.tx is not tx:
+            capture = ReadCapture(self, view, tx)
+            self._transient_capture = capture
+        return capture
+
+    def _read_record(self, identity):
+        return self._read_capture().reader(identity)
 
     def _stage(self, *, created=None, edits=None, stores=None):
         tx = self._writing()
@@ -245,6 +272,9 @@ class _Handle(Handle):
     def _assign(self, identity, name, key, value):
         tx = self._writing()
         slot = _slot(identity, name, key)
+        migration_metadata.guard_slot(tx.base, tx, slot)
+        self.ensure_migrated(identity)
+        tx = self._writing()
         _validate_assignment(tx.base, slot, value, tx)
         candidate = self._stage(edits={slot: value})
         if name in (
@@ -263,8 +293,9 @@ class _Handle(Handle):
     def _remove(self, identity, name, key=None):
         tx = self._writing()
         slot = _slot(identity, name, key)
-        if _identity(tx.base, identity, tx) is _ABSENT:
-            raise NotThere("instance")
+        migration_metadata.guard_slot(tx.base, tx, slot)
+        self.ensure_migrated(identity)
+        tx = self._writing()
         if _raw(tx.base, slot, tx) is _ABSENT:
             return
         candidate = self._stage(edits={slot: _DELETED})
@@ -292,7 +323,7 @@ class _Handle(Handle):
             return None
         tx = self._tx
         return TransactionInfo(
-            tx.identity, TransactionOrigin.EXPLICIT_USER, _version(tx.base), tx.revision, False
+            tx.identity, tx.origin, _version(tx.base), tx.revision, False
         )
 
     def set_migration_runner(self, runner):
@@ -303,6 +334,14 @@ class _Handle(Handle):
         if self._fixed is not None:
             raise NotAllowed("fixed")
         self._migration_runner = runner
+
+    def install_migrations(self):
+        migration_metadata.install(self)
+
+    def ensure_migrated(self, instance_id):
+        self._writing()
+        _uuid(instance_id)
+        return self._read_capture().access(instance_id, explicit=True)
 
     def prepare_schema_change(self, proposal):
         from .migrations import _prepare
@@ -378,9 +417,7 @@ class _Handle(Handle):
         from .model import _Instance
 
         _uuid(instance_id)
-        view, tx = self._read()
-        if _identity(view, instance_id, tx) is _ABSENT:
-            raise NotThere("instance")
+        self._read_record(instance_id)
         return _Instance(self, instance_id)
 
     def get_concept(self, concept_name):
@@ -426,6 +463,7 @@ class _Handle(Handle):
             raise NotThere("concept_instance")
         from .model import _Instance
 
+        self._read_record(instance_id)
         return _Instance(self, instance_id)
 
     def get_store_property(self, property_name):
@@ -448,6 +486,8 @@ class _Handle(Handle):
 
     def set_keyed_store_property(self, property_name, key, value):
         _text(property_name)
+        if property_name == "migration_applied":
+            raise NotAllowed("immutable_migration_metadata")
         if not isinstance(value, PropertyValue):
             raise NotAcceptable("invalid_value")
         tx = self._writing()
@@ -462,6 +502,9 @@ class _Handle(Handle):
     def start_transaction(self):
         self._check(mutable=True)
         if self._tx is not None:
+            if self._tx.origin is TransactionOrigin.MIGRATION_READ:
+                self._tx = replace(self._tx, origin=TransactionOrigin.EXPLICIT_USER)
+                return self
             raise NotAllowed("transaction_open")
         unit = self._unit
         if not unit.writer.acquire(blocking=False):
@@ -473,12 +516,28 @@ class _Handle(Handle):
             raise
         return self
 
-    def _begin_locked(self):
+    def _begin_migration(self, view):
+        self._check(mutable=True)
+        if self._tx is not None:
+            raise NotAllowed("migration_capture_changed")
+        unit = self._unit
+        if not unit.writer.acquire(blocking=False):
+            raise WriterBusy("writer_busy")
+        try:
+            self._begin_locked(origin=TransactionOrigin.MIGRATION_READ, expected=view)
+        except BaseException:
+            unit.writer.release()
+            raise
+
+    def _begin_locked(self, *, origin=TransactionOrigin.EXPLICIT_USER, expected=None):
         self._check(mutable=True)
         owner = self._storage._session.owner
         with owner.lock:
+            base = _capture(self._unit)
+            if expected is not None and _version(base) != _version(expected):
+                raise NotAllowed("migration_capture_changed")
             identity = owner.allocate()
-            tx = _Transaction(identity, _capture(self._unit))
+            tx = _Transaction(identity, base, origin=origin)
             attempts = dict(owner.attempts)
             attempts[(self._unit.identity, identity)] = TransactionOutcome(
                 Status.UNKNOWN
@@ -518,17 +577,18 @@ class _Handle(Handle):
             raise
 
     def _commit(self):
-        tx = self._writing()
+        from ._migration_live import refresh_receipts
+
+        tx = refresh_receipts(self._writing())
         pub = tx.base[0][1]
-        edits = {
-            k: v
-            for k, v in tx.edits.items()
-            if (
-                _raw(tx.base, k) is not _ABSENT
-                if v is _DELETED
-                else _raw(tx.base, k) != v
-            )
-        }
+
+        def changes_value(slot, value):
+            if slot in tx.owned_writes:
+                return True
+            before = _raw(tx.base, slot)
+            return before is not _ABSENT if value is _DELETED else before != value
+
+        edits = {k: v for k, v in tx.edits.items() if changes_value(k, v)}
         stores = {
             k: v
             for k, v in tx.stores.items()
@@ -694,7 +754,9 @@ class _Handle(Handle):
         unit, _, _ = self._layer(layer_uuid)
         pub = unit.envelope.history[changes[-2].change_number]
         return _Handle(
-            self._storage, unit, ((unit, pub),) + pub.base,
+            self._storage,
+            unit,
+            ((unit, pub),) + pub.base,
             migration_runner=self._migration_runner,
         ).get_instance(instance_id)
 
@@ -773,7 +835,9 @@ class _Handle(Handle):
         return iter(
             tuple(
                 _Handle(
-                    self._storage, unit, ((unit, event),) + event.base,
+                    self._storage,
+                    unit,
+                    ((unit, event),) + event.base,
                     migration_runner=self._migration_runner,
                 )
                 for n in numbers
@@ -828,7 +892,9 @@ class _Handle(Handle):
                 child_lists = tuple(
                     (parent, parent.children + (unit,)) for parent in units
                 )
-                handle = _Handle(self._storage, unit, migration_runner=self._migration_runner)
+                handle = _Handle(
+                    self._storage, unit, migration_runner=self._migration_runner
+                )
                 local = dict(self._storage._session.handles)
                 local[identity] = handle
                 owner.units = registry
@@ -855,3 +921,8 @@ class _Handle(Handle):
         from .queries import _query
 
         return _query(self, concept_id, condition)
+
+    def _evaluate_graph(self, selection, params):
+        from .queries import _evaluate_graph
+
+        return _evaluate_graph(self, selection, params)

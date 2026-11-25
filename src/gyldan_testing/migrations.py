@@ -51,6 +51,7 @@ from gyldan_core.values import _text, _uuid
 
 from ._migration_schema import (
     _affected_concepts,
+    _apply_detached,
     _entry_type,
     _fallback_conflicts,
     _field,
@@ -222,6 +223,24 @@ def _is_sha256(value):
     )
 
 
+def _runtime_identity(runner, expected_manifest):
+    manifest = runner.runtime_manifest()
+    try:
+        digest = _manifest_digest(manifest)
+    except NotAcceptable as error:
+        raise NotAllowed("migration_runtime_mismatch") from error
+    if manifest != expected_manifest:
+        expected, supplied = json.loads(expected_manifest), json.loads(manifest)
+        names = ("runner", "implementation", "python_version", "cache_tag")
+        same_runtime = all(expected[name] == supplied[name] for name in names)
+        raise NotAllowed(
+            "migration_dependency_changed"
+            if same_runtime
+            else "migration_runtime_mismatch"
+        )
+    return digest
+
+
 def _pin(handle):
     """Capture topology and immutable publications under the short owner lock."""
     owner = handle._storage._session.owner
@@ -388,7 +407,9 @@ def _origin_slot(view, slot):
     return None, None
 
 
-def _visible_record(view, identity):
+def _visible_record(view, identity, tx=None):
+    if tx is not None and identity in tx.created:
+        return tx.created[identity], ["layer", view[0][0].identity]
     for unit, publication in view:
         if identity in publication.created:
             return publication.created[identity], ["layer", unit.identity]
@@ -421,6 +442,7 @@ class _Issue:
     definition: str | None = None
     property: str = ""
     key: QueryKey | None = None
+    step: str | None = None
 
 
 class _AssignmentError(NotAcceptable):
@@ -446,6 +468,8 @@ class _Result:
     values: dict
     owned: dict
     issues: tuple = ()
+    borrowed_view: tuple | None = None
+    borrowed_origins: object = None
 
 
 class _Record:
@@ -463,11 +487,9 @@ class _Record:
             self._view, self._schema = binding.source, binding.source_schema
         else:
             self._view, self._schema = binding.target, binding.target_schema
-        self._properties = _definitions(self._view, actual)
-        self._source_properties = (
-            self._properties
-            if side == "source"
-            else _definitions(binding.source, actual)
+        self._properties = scan.properties(self._schema, self._view, actual)
+        self._source_properties = scan.properties(
+            binding.source_schema, binding.source, actual
         )
         if all(concept.identity != actual for concept in self._schema.graph):
             graph = _normalize_graph(
@@ -486,8 +508,8 @@ class _Record:
     ):
         self._scan.reads.append(
             MigrationReadEvidence(
-                self._scan.binding.unit.identity,
-                self._schema.anchor,
+                self._scan.receiving_unit.identity,
+                self._scan.evidence_version,
                 self._id if record is None else record,
                 None if definition is None else definition.identity,
                 name,
@@ -527,13 +549,22 @@ class _Record:
     def _slot(self, name, key):
         selector = _slot(self._id, name, key)
         if self._result is not None and selector in self._result.owned:
+            origins = self._result.borrowed_origins or {}
             return self._result.owned[selector], [
                 "step",
-                self._scan.prepared._migration,
+                origins.get(selector, self._scan.prepared._migration),
             ]
+        if self._result is not None and self._result.borrowed_view is not None:
+            borrowed, tx = self._result.borrowed_view
+            _, origin = _origin_slot(borrowed, selector)
+            if tx is not None and selector in tx.edits:
+                origin = ["layer", borrowed[0][0].identity]
+            return self._result.values.get(selector), origin
         value, origin = _origin_slot(self._view, selector)
         if self._side == "target" and not self._copied(name) and value is not None:
             return None, None
+        if selector in self._scan.origins:
+            origin = ["step", self._scan.origins[selector]]
         return value, origin
 
     def _copied(self, name):
@@ -622,12 +653,23 @@ class _Record:
     def reference(self, target_uuid):
         self._check()
         identity = _uuid(target_uuid)
-        actual, origin = _visible_record(self._view, identity)
+        view, tx = (
+            self._scan.reference_view if self._side == "target" else (self._view, None)
+        )
+        actual, origin = _visible_record(view, identity, tx)
         self._evidence("existence", [actual, origin], record=identity)
         if actual is None:
             raise NotThere("reference")
         result = None
-        if self._side == "target" and actual in self._scan.affected:
+        if self._side == "target" and self._scan.resolve_target is not None:
+            result = self._scan.resolve_target(identity, actual, self._scan)
+        elif (
+            self._side == "source"
+            and self._scan.resolve_source is not None
+            and actual in self._scan.affected
+        ):
+            result = self._scan.resolve_source(identity, actual, self._scan)
+        elif self._side == "target" and actual in self._scan.affected:
             result = self._scan.trial(identity, actual)
             if issue := next((row for row in result.issues if row.blocks), None):
                 raise NotAcceptable(issue.reason)
@@ -673,9 +715,36 @@ class _Lifetime:
 
 
 class _Scan:
-    def __init__(self, prepared, binding):
+    def __init__(
+        self,
+        prepared,
+        binding,
+        *,
+        mode=MigrationMode.ASSESSMENT,
+        transaction=None,
+        evidence_version=None,
+        origins=None,
+        resolve_target=None,
+        resolve_source=None,
+        receiving_unit=None,
+        reference_view=None,
+        baseline=None,
+        source_capture=None,
+    ):
         self.prepared = prepared
         self.binding = binding
+        self._base_binding = binding
+        self.mode = mode
+        self.transaction = transaction
+        self.evidence_version = evidence_version or binding.source_schema.anchor
+        self.origins = origins or {}
+        self.resolve_target = resolve_target
+        self.resolve_source = resolve_source
+        self.receiving_unit = receiving_unit or binding.unit
+        self.reference_view = reference_view or (binding.target, None)
+        self.source_capture = source_capture or QueryView(binding.source_schema.anchor)
+        self.baseline = baseline
+        self._baseline_observed = set()
         self.affected = (
             frozenset()
             if binding.retained_cow
@@ -690,16 +759,69 @@ class _Scan:
         self._done = {}
         self._active = set()
 
+    def properties(self, snapshot, view, actual):
+        if self.mode is MigrationMode.ASSESSMENT:
+            return _definitions(view, actual)
+        descriptor = next(
+            (item for item in snapshot.graph if item.identity == actual), None
+        )
+        if descriptor is None:
+            raise NotAcceptable("migration_dependency_missing")
+        return {item.name: item for item in descriptor.properties}
+
     def trial(self, identity, actual):
         if identity in self._active:
             raise NotAcceptable("migration_cycle")
         if identity not in self._done:
             self._active.add(identity)
             try:
-                self._done[identity] = self._trial(identity, actual)
+                self._done[identity] = self._trial_with_baseline(identity, actual)
             finally:
                 self._active.remove(identity)
         return self._done[identity]
+
+    def _trial_with_baseline(self, identity, actual):
+        if self.baseline is None:
+            return self._trial(identity, actual)
+        view, logical = self.baseline.reader(identity)
+        if logical is None:
+            return self._trial(identity, actual)
+        before, origins, references = self.binding, self.origins, self.reference_view
+        base = self._base_binding
+        try:
+            self.binding = replace(
+                base,
+                source=_apply_detached(view, view[0][0], {}, logical.edits),
+                target=_apply_detached(
+                    base.target, base.target[0][0], {}, logical.edits
+                ),
+            )
+            self.origins = {
+                slot: effect.step
+                for result in self.baseline.results.values()
+                for slot, effect in result.writes.items()
+            }
+            self.reference_view = self.binding.target, None
+            for key, result in self.baseline.results.items():
+                if key not in self._baseline_observed:
+                    self.reads.extend(result.reads)
+                    self._baseline_observed.add(key)
+            if self.runtime is None:
+                self.runtime = next(
+                    (
+                        result.runtime
+                        for result in self.baseline.results.values()
+                        if result.runtime is not None
+                    ),
+                    None,
+                )
+            return self._trial(identity, actual)
+        finally:
+            self.binding, self.origins, self.reference_view = (
+                before,
+                origins,
+                references,
+            )
 
     def _trial(self, identity, actual):
         result = _Result({}, {})
@@ -781,59 +903,68 @@ class _Scan:
         prepared, binding = self.prepared, self.binding
         script = prepared.proposal.script
         if prepared._runner is None:
+            if self.mode is not MigrationMode.ASSESSMENT:
+                raise NotAllowed("migration_runner_unavailable")
             return _Issue(Outcome.UNREADABLE, "migration_runner_unavailable", True)
         try:
             with migration_callback():
-                manifest = prepared._runner.runtime_manifest()
-                try:
-                    runtime_digest = _manifest_digest(manifest)
-                except NotAcceptable as error:
-                    raise NotAllowed("migration_runtime_mismatch") from error
-                if manifest != script.runtime_manifest:
-                    expected, supplied = (
-                        json.loads(script.runtime_manifest),
-                        json.loads(manifest),
-                    )
-                    identity_fields = (
-                        "runner",
-                        "implementation",
-                        "python_version",
-                        "cache_tag",
-                    )
-                    same_runtime = all(
-                        expected[key] == supplied[key] for key in identity_fields
-                    )
-                    raise NotAllowed(
-                        "migration_dependency_changed"
-                        if same_runtime
-                        else "migration_runtime_mismatch"
-                    )
-                self.runtime = runtime_digest
+                self.runtime = _runtime_identity(
+                    prepared._runner, script.runtime_manifest
+                )
                 invocation = MigrationInvocation(
                     prepared._migration,
                     prepared._database_uuid,
-                    binding.unit.identity,
+                    self.receiving_unit.identity,
                     old._id,
                     old._actual,
-                    QueryView(binding.source_schema.anchor),
+                    self.source_capture,
                     binding.source_schema,
                     binding.target_schema,
                     script,
-                    MigrationMode.ASSESSMENT,
-                    None,
+                    self.mode,
+                    self.transaction,
                 )
                 returned = prepared._runner.invoke(invocation, old, new)
                 if returned is not None:
                     raise NotAcceptable("invalid_migration_result")
         except _AssignmentError as error:
+            if self.mode is not MigrationMode.ASSESSMENT:
+                raise MigrationFailed(
+                    prepared._migration,
+                    self.receiving_unit.identity,
+                    old._id,
+                    property=error.property_name,
+                    key=error.key,
+                    phase="execute",
+                    reason=error.reason,
+                ) from error
             return error.row()
         except MigrationFailed as error:
+            if self.mode is not MigrationMode.ASSESSMENT:
+                raise
             if isinstance(error.__cause__, _AssignmentError):
                 return error.__cause__.row()
             reason = error.reason
         except (NotAcceptable, NotAllowed, NotThere) as error:
+            if self.mode is not MigrationMode.ASSESSMENT:
+                if isinstance(error, NotAllowed):
+                    raise
+                raise MigrationFailed(
+                    prepared._migration,
+                    self.receiving_unit.identity,
+                    old._id,
+                    phase="execute",
+                    reason=error.reason,
+                ) from error
             reason = error.reason
-        except Exception:  # noqa: BLE001 - untyped custom callback failures are report rows.
+        except Exception as error:
+            if self.mode is not MigrationMode.ASSESSMENT:
+                raise MigrationFailed(
+                    prepared._migration,
+                    self.receiving_unit.identity,
+                    old._id,
+                    phase="execute",
+                ) from error
             reason = "migration_failed"
         else:
             return None
@@ -888,7 +1019,8 @@ class _Scan:
         if declared is not T.UNKNOWN and value.property_type is not declared:
             raise NotAcceptable("property_type_mismatch")
         if value.property_type is T.CONCEPT_INSTANCE and value.value is not None:
-            actual, origin = _visible_record(new._view, value.value)
+            view, tx = new._scan.reference_view
+            actual, origin = _visible_record(view, value.value, tx)
             new._evidence("existence", [actual, origin], record=value.value)
             if actual is None:
                 raise NotAcceptable("invisible_reference")
@@ -897,7 +1029,7 @@ class _Scan:
                 new._evidence(
                     "schema", [actual, new._schema.digest.hex()], record=value.value
                 )
-                if not _is_a(new._view, actual, target):
+                if not _is_a(view, actual, target, tx):
                     raise NotAcceptable("reference_target_mismatch")
         validator = dict(definition.metadata).get("validator")
         if validator is not None:
@@ -952,6 +1084,23 @@ def _report_rows(prepared, binding, scan):
             continue
         try:
             result = scan.trial(identity, actual)
+        except MigrationFailed as error:
+            yield (
+                identity,
+                actual,
+                _Issue(
+                    Outcome.CONVERSION_FAILED,
+                    error.reason,
+                    True,
+                    property=error.property or "",
+                    key=error.key,
+                    step=error.migration_uuid,
+                ),
+            )
+            continue
+        except NotAllowed as error:
+            yield identity, actual, _Issue(Outcome.UNREADABLE, error.reason, True)
+            continue
         except (NotAcceptable, NotThere) as error:
             if error.reason in {"invalid_migration_result", "migration_cycle"}:
                 yield (
@@ -975,6 +1124,8 @@ def _report_rows(prepared, binding, scan):
 
 
 def _check_migrations(handle, prepared, report):
+    from ._migration_live import ReadCapture
+
     handle._check()
     owner = handle._storage._session.owner
     if (
@@ -993,7 +1144,14 @@ def _check_migrations(handle, prepared, report):
     complete, stop = True, False
     blocking, runtime = 0, None
     for binding in prepared._bindings:
-        scan = _Scan(prepared, binding)
+        baseline = None
+        if (
+            not binding.retained_cow
+            and _identity(binding.source, _MIGRATION_CONCEPT) is not _ABSENT
+        ):
+            baseline = ReadCapture(handle, binding.source, None, transient=True)
+            baseline.runner = prepared._runner
+        scan = _Scan(prepared, binding, baseline=baseline)
         counts_for_handle = dict.fromkeys(Outcome, 0)
         blocking_for_handle = 0
         for identity, actual, issue in _report_rows(prepared, binding, scan):
@@ -1011,7 +1169,7 @@ def _check_migrations(handle, prepared, report):
                 issue.property,
                 issue.key,
                 prepared._migration,
-                prepared._migration,
+                issue.step or prepared._migration,
                 issue.outcome,
                 issue.reason,
                 issue.blocks,

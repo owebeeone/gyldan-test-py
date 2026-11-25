@@ -107,6 +107,17 @@ still assess their committed views. The callback guard covers report
 cancellation decisions, transaction lifecycle, edits and builder buffers
 across endpoints. Preflight creates no transaction attempts or publications.
 
+## Live conversion
+
+The reference provider stores transition definitions and receipts as ordinary
+model records. A migrated read opens one receiving attempt or uses its caller's
+attempt. Detached step results feed the next exact schema transition. Queries
+and graph reads see the conversion before matching or projecting a record.
+Commit retains the accepted values and their receipt. Rollback discards both.
+Committed, fixed and retained captures can evaluate older records transiently.
+The live-conversion tests seed application schema transitions through a private
+fixture while guarded schema publication is under development.
+
 ## Provider limits
 
 No persistence or interprocess sharing is claimed. Native directory scanning,

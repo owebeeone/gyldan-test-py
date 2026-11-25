@@ -12,6 +12,7 @@ from gyldan_core import (
     QueryView,
 )
 
+from ._migration_metadata import heads
 from .queries import _descriptors
 from .schema import _definitions, _entries, _slot
 from .state import _ABSENT, _identity, _raw, _version
@@ -32,7 +33,13 @@ def _describe(view, tx, identity, graph=None):
     if graph is None:
         graph = _descriptors(view, (actual,))
     return QueryMetadata(
-        identity, actual, _token(view, tx), _version(view), graph, actual in graph
+        identity,
+        actual,
+        _token(view, tx),
+        _version(view),
+        graph,
+        actual in graph,
+        bool(heads(view, actual, tx)),
     )
 
 
@@ -41,8 +48,24 @@ def _reading(handle, identity, name, key, *, cached, entries, committed):
         raise NotAcceptable("invalid_read_options")
     selector = _slot(identity, name, key)
     view, tx = handle._read()
-    if committed:
-        tx = None
+    if committed and (tx is not None or handle._fixed is None):
+        # A committed-only read may evaluate virtually under the committed
+        # schema without enlisting a live attempt.
+        return _reading(
+            type(handle)(
+                handle._storage,
+                handle._unit,
+                view,
+                migration_runner=handle._migration_runner,
+            ),
+            identity,
+            name,
+            key,
+            cached=cached,
+            entries=entries,
+            committed=False,
+        )
+    view, tx = handle._read_record(identity)
     token = _token(view, tx)
     scope = handle._storage._session.owner.identity
     if isinstance(cached, PropertyReading) and (

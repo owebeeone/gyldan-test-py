@@ -107,6 +107,11 @@ It has two jobs:
   target records. Conversion, projection and value validation report through
   the Core Py assessment interface. Supported provider mutations refuse
   reentry while invoking a runner or delivering an assessment report row.
+- **TPY-28.** Live reads evaluate stored transitions against a pinned source
+  and stage one owned batch of values and receipts in the receiving attempt.
+  A migration-read attempt can be adopted by an explicit transaction. Fixed
+  views evaluate transiently. Queries and projections read the same captured
+  logical values their conversions produce.
 
 ### The catalogue
 

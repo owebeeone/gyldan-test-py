@@ -1,0 +1,828 @@
+"""Conversion through a pinned reference-provider read capture."""
+
+from dataclasses import dataclass, replace
+
+from gyldan_core import (
+    MigrationFailed,
+    NotAcceptable,
+    NotAllowed,
+    NotThere,
+    QueryKey,
+    QueryView,
+    SchemaChanged,
+)
+from gyldan_core.migrations import (
+    MigrationMode,
+    canonical_digest,
+    canonical_json,
+    encode_key,
+    encode_read,
+    encode_value,
+    encode_version,
+    migration_callback,
+    reject_migration_reentry,
+)
+
+from . import _migration_metadata as metadata
+from ._migration_schema import _apply_detached, _graph, _same_binding
+from .migrations import _Binding, _Result, _runtime_identity, _Scan
+from .schema import _definitions, _entries, _get, _parents, _slot
+from .state import (
+    _ABSENT,
+    _DELETED,
+    _frozen,
+    _identity,
+    _raw,
+    _Transaction,
+    _version,
+)
+
+
+def _graph_binding(snapshot, actual):
+    return next(
+        (concept for concept in snapshot.graph if concept.identity == actual), None
+    )
+
+
+def _compatible_tail(before, after):
+    if (
+        before is None
+        or after is None
+        or (before.identity, before.name, before.parents, before.python_name)
+        != (after.identity, after.name, after.parents, after.python_name)
+    ):
+        return False
+    source = {item.name: item for item in before.properties}
+    target = {item.name: item for item in after.properties}
+    return all(target.get(name) == value for name, value in source.items()) and all(
+        not item.required or item.default is not None
+        for name, item in target.items()
+        if name not in source
+    )
+
+
+def _at_or_before(left, right):
+    numbers = {item.handle_uuid: item.change_number for item in right.layers}
+    return all(
+        numbers.get(item.handle_uuid, -1) >= item.change_number for item in left.layers
+    )
+
+
+def _schema_identity(view, actual, tx):
+    return (
+        _get(view, actual, "name", tx),
+        _get(view, actual, "python_name", tx),
+        _parents(view, actual, tx),
+        _definitions(view, actual, tx),
+    )
+
+
+@dataclass(frozen=True)
+class _Step:
+    edge: object
+    source: object
+    target: object
+
+
+@dataclass(frozen=True)
+class _Invocation:
+    proposal: object
+    _migration: str
+    _runner: object
+    _database_uuid: str
+
+
+@dataclass(frozen=True)
+class _Effect:
+    definition: str
+    value: object
+    step: str
+
+
+@dataclass(frozen=True)
+class _Materialized:
+    record: str
+    actual: str
+    path: tuple
+    source: object
+    source_version: object
+    target: object
+    writes: object
+    reads: tuple
+    retained: tuple
+    runtime: bytes | None
+    mode: str = "converted"
+
+
+@dataclass(frozen=True)
+class _Attached:
+    materialized: _Materialized
+    receipt: str
+
+
+@dataclass(frozen=True)
+class _Prefix:
+    conversion: _Materialized
+    values: object
+    physical: tuple
+
+
+def _resolve_binding(view, edge, owner_id=None):
+    layers = (
+        view
+        if owner_id is None
+        else (layer for layer in view if layer[0].identity == owner_id)
+    )
+    for unit, _ in layers:
+        if result := metadata.binding(view, edge, unit.identity):
+            return _Step(edge, *result)
+    return _Step(edge, edge.source, edge.target)
+
+
+def _path(view, actual):
+    enabled, catalog = metadata.visible_transitions(view, actual)
+    if not enabled:
+        return ()
+    steps = {
+        identity: _resolve_binding(view, edge) for identity, edge in catalog.items()
+    }
+    visiting, visited = set(), set()
+
+    def requirements(identity):
+        if identity in visiting:
+            raise NotAcceptable("migration_cycle")
+        if identity in visited:
+            return
+        visiting.add(identity)
+        edge = (
+            steps[identity].edge
+            if identity in steps
+            else metadata.transition(view, identity)
+        )
+        for dependency in edge.proposal.depends_on:
+            if _identity(view, dependency) != metadata.MIGRATION:
+                raise NotAcceptable("migration_dependency_missing")
+            requirements(dependency)
+        visiting.remove(identity)
+        visited.add(identity)
+
+    def chain(identity):
+        path = []
+        while identity is not None:
+            if any(step.edge.identity == identity for step in path):
+                raise NotAcceptable("migration_cycle")
+            if len(path) >= 64:
+                raise NotAcceptable("invalid_migration")
+            requirements(identity)
+            step = steps[identity]
+            path.append(step)
+            candidates = [
+                prior
+                for key, prior in steps.items()
+                if key != identity
+                and prior.target.anchor != step.target.anchor
+                and _at_or_before(prior.target.anchor, step.source.anchor)
+                and _compatible_tail(
+                    _graph_binding(prior.target, actual),
+                    _graph_binding(step.source, actual),
+                )
+            ]
+            latest = [
+                prior
+                for prior in candidates
+                if not any(
+                    prior is not other
+                    and _at_or_before(prior.target.anchor, other.target.anchor)
+                    and prior.target.anchor != other.target.anchor
+                    for other in candidates
+                )
+            ]
+            if len(latest) > 1:
+                raise NotAcceptable("migration_conflict")
+            identity = latest[0].edge.identity if latest else None
+        return tuple(reversed(path))
+
+    paths = [chain(identity) for identity in enabled]
+    complete = [
+        path
+        for path in paths
+        if set(enabled).issubset({step.edge.identity for step in path})
+    ]
+    if len(complete) != 1:
+        raise NotAcceptable("migration_conflict")
+    return complete[0]
+
+
+def _local_history(view, record, actual, steps, tx=None):
+    _, publication = view[0]
+    names = {
+        prop.name
+        for step in steps
+        for captured, selected in (
+            (step.source, step.edge.proposal.input_definitions),
+            (step.target, step.edge.proposal.output_definitions),
+        )
+        if (descriptor := _graph_binding(captured, actual)) is not None
+        for prop in descriptor.properties
+        if not selected or prop.identity in selected
+    }
+    return (
+        record in publication.created
+        or any(
+            slot.record_id == record and slot.property_name in names
+            for slot in publication.slots
+        )
+        or tx is not None
+        and (
+            record in tx.created
+            or any(
+                slot.record_id == record and slot.property_name in names
+                for slot in tx.edits
+            )
+        )
+    )
+
+
+def _already_current(view, tx, record, actual, steps, step):
+    for index, (unit, _) in enumerate(view):
+        layer = view[index:]
+        local = tx if index == 0 else None
+        binding = _resolve_binding(view, step.edge, unit.identity)
+        applied = metadata.receipt(layer, record, binding.target.id, local)
+        if applied is not None:
+            _, kind, path = applied
+            if kind == "converted" and path[-1] != step.edge.identity:
+                raise NotAcceptable("invalid_migration")
+            return True
+        if _local_history(layer, record, actual, steps, local):
+            return False
+    return False
+
+
+def _suffixed(view, tx, record, actual, path):
+    latest = next(
+        (
+            index
+            for index in reversed(range(len(path)))
+            if _already_current(view, tx, record, actual, path, path[index])
+        ),
+        -1,
+    )
+    return path[latest + 1 :]
+
+
+def _typed_rows(reads):
+    return [
+        value
+        for _, value in sorted(
+            {
+                canonical_json(encode_read(row)): encode_read(row) for row in reads
+            }.items()
+        )
+    ]
+
+
+def _receipt_edits(owner_id, attached, tx):
+    materialized = attached.materialized
+    identity = attached.receipt
+    writes = [
+        [
+            slot.record_id,
+            effect.definition,
+            slot.property_name,
+            encode_key(QueryKey(slot.property_instance_id)),
+            encode_value(None if tx.edits[slot] is _DELETED else tx.edits[slot]),
+            owner_id,
+        ]
+        for slot, effect in sorted(
+            materialized.writes.items(),
+            key=lambda pair: (
+                pair[0].record_id,
+                pair[1].definition,
+                pair[0].property_name,
+                QueryKey(pair[0].property_instance_id),
+            ),
+        )
+    ]
+    fields = {
+        "format": metadata.text("gyldan.migration_applied.v1"),
+        "owner_uuid": metadata.text(owner_id),
+        "record_uuid": metadata.text(materialized.record),
+        "concept": metadata.reference(materialized.actual),
+        "kind": metadata.text(materialized.mode),
+        "target_schema": metadata.reference(materialized.target.id),
+        "path": metadata.json_text(list(materialized.path)),
+        "read_set": metadata.json_text(_typed_rows(materialized.reads)),
+        "retained": metadata.json_text(_typed_rows(materialized.retained)),
+        "writes_digest": metadata.text(canonical_digest(writes).hex()),
+    }
+    if materialized.source is not None:
+        fields["source_schema"] = metadata.reference(materialized.source.id)
+        fields["source_version"] = metadata.json_text(
+            encode_version(materialized.source_version)
+        )
+    if materialized.runtime is not None:
+        fields["runtime_digest"] = metadata.text(materialized.runtime.hex())
+    return {_slot(identity, name): value for name, value in fields.items()}
+
+
+def refresh_receipts(tx):
+    if not tx.materialized:
+        return tx
+    edits = dict(tx.edits)
+    for attached in tx.materialized.values():
+        edits.update(_receipt_edits(tx.base[0][0].identity, attached, tx))
+    return replace(tx, edits=_frozen(edits))
+
+
+def _receipt_batch(handle, tx, materializations):
+    owner = handle._storage._session.owner
+    created, edits, stores = dict(tx.created), dict(tx.edits), dict(tx.stores)
+    applied = dict(tx.materialized)
+    retained_writes = set(tx.owned_writes)
+    for result in materializations:
+        identity = owner.allocate()
+        created[identity] = metadata.APPLIED
+        for slot, effect in result.writes.items():
+            edits[slot] = _DELETED if effect.value is None else effect.value
+            retained_writes.add(slot)
+        stores[("migration_applied", f"{result.record}/{result.target.id}")] = (
+            metadata.reference(identity)
+        )
+        applied[result.record, result.target.id] = _Attached(result, identity)
+    return refresh_receipts(
+        replace(
+            tx,
+            created=_frozen(created),
+            edits=_frozen(edits),
+            stores=_frozen(stores),
+            materialized=_frozen(applied),
+            owned_writes=frozenset(retained_writes),
+        )
+    )
+
+
+def stage_created(handle, tx, identity, actual):
+    enabled = metadata.heads(tx.base, actual, tx)
+    if not enabled:
+        return tx
+    if len(enabled) != 1:
+        raise NotAcceptable("migration_conflict")
+    current = _resolve_binding(tx.base, metadata.transition(tx.base, enabled[0]))
+    result = _Materialized(
+        identity,
+        actual,
+        (),
+        None,
+        None,
+        current.target,
+        _frozen({}),
+        (),
+        (),
+        None,
+        "created",
+    )
+    return _receipt_batch(handle, tx, (result,))
+
+
+class ReadCapture:
+    """One committed ancestry and logical pending revision, shared across a read."""
+
+    def __init__(self, handle, view, tx, *, transient=False):
+        self.handle, self.view, self.tx = handle, view, tx
+        self.owner = handle._storage._session.owner
+        self.runner = handle._migration_runner
+        self.version = _version(view)
+        self.attempt = tx.identity if tx is not None else None
+        self.mode = (
+            MigrationMode.HISTORICAL
+            if transient
+            or handle._fixed is not None
+            or handle._unit.closed
+            or handle._storage._session.stale
+            else MigrationMode.LIVE
+        )
+        self.results = {}
+        self._paths = {}
+        self._active = set()
+        self._batch = None
+        self._accepted_prefixes = {}
+
+    def _path_for(self, actual):
+        if actual not in self._paths:
+            path = _path(self.view, actual)
+            if path and any(len(unit.parents) > 1 for unit, _ in self.view):
+                raise NotAcceptable("migration_conflict")
+            earlier = set()
+            for step in path:
+                source = self._verify_epoch(step.source)
+                self._verify_epoch(step.target)
+                if _graph_binding(step.source, actual) is not None and (
+                    set(metadata.heads(source, actual)) - earlier
+                ):
+                    raise NotAcceptable("migration_dependency_missing")
+                earlier.add(step.edge.identity)
+            self._paths[actual] = path
+        return self._paths[actual]
+
+    def _verify_epoch(self, schema):
+        if not _at_or_before(schema.anchor, self.version):
+            raise NotAcceptable("migration_dependency_missing")
+        physical = metadata.view_at(self.owner, schema.anchor)
+        if tuple(_graph(physical)) != schema.graph:
+            raise NotAcceptable("migration_conflict")
+        return physical
+
+    def _logical(self):
+        if not self.results:
+            return self.tx
+        original = self.tx or _Transaction(self.attempt, self.view)
+        edits = dict(original.edits)
+        for result in self.results.values():
+            edits.update(
+                {
+                    slot: _DELETED if effect.value is None else effect.value
+                    for slot, effect in result.writes.items()
+                }
+            )
+        return replace(original, edits=_frozen(edits))
+
+    def access(self, record, *, explicit=False):
+        actual = _identity(self.view, record, self.tx)
+        if actual is _ABSENT:
+            raise NotThere("instance")
+        if record in self.results or self.tx is not None and record in self.tx.created:
+            return False
+        path = _suffixed(self.view, self.tx, record, actual, self._path_for(actual))
+        if not path:
+            return False
+        implicit = False
+        if self.mode is MigrationMode.LIVE:
+            reject_migration_reentry()
+            if self.handle._storage._session.read_only:
+                raise NotAllowed("migration_requires_write")
+            scripts = [
+                step.edge.proposal.script
+                for step in path
+                if step.edge.proposal.script is not None
+            ]
+            if scripts and self.runner is None:
+                raise NotAllowed("migration_runner_unavailable")
+            if self.attempt is None:
+                if explicit:
+                    raise NotAllowed("no_transaction")
+                with migration_callback():
+                    for expected in dict.fromkeys(
+                        script.runtime_manifest for script in scripts
+                    ):
+                        _runtime_identity(self.runner, expected)
+                self.handle._begin_migration(self.view)
+                self.attempt = self.handle._tx.identity
+                implicit = True
+            elif self.handle._tx is None or self.handle._tx.identity != self.attempt:
+                raise NotAllowed("migration_context_ended")
+        self._batch = {}
+        self._prefixes = dict(self._accepted_prefixes)
+        self._dependencies = {}
+        try:
+            self._evaluate(record, actual, path)
+            while self._dependencies:
+                dependency, (kind, pending) = self._dependencies.popitem()
+                self._evaluate(dependency, kind, pending)
+            attached = self._attach() if self.mode is MigrationMode.LIVE else False
+            self.results.update(self._batch)
+            self._accepted_prefixes = self._prefixes
+            return attached
+        except BaseException:
+            if (
+                implicit
+                and self.handle._tx is not None
+                and self.handle._tx.identity == self.attempt
+            ):
+                self.handle.rollback()
+                self.attempt = None
+            raise
+        finally:
+            self._batch = None
+            self._prefixes = None
+            self._dependencies = None
+
+    def reader(self, record):
+        self.access(record)
+        return self.view, self._logical()
+
+    def _evaluate(self, record, actual, path):
+        if record in self._batch:
+            return self._batch[record]
+        if record in self.results:
+            return self.results[record]
+        if self.mode is MigrationMode.LIVE:
+            applied = self.handle._tx.materialized.get((record, path[-1].target.id))
+            if applied is not None:
+                saved = applied.materialized
+                if saved.path != tuple(step.edge.identity for step in path):
+                    raise NotAllowed("migration_capture_changed")
+                self._batch[record] = saved
+                return saved
+        result = self._run(record, actual, path)
+        self._batch[record] = result
+        return result
+
+    def _receiving_source(self, anchor):
+        if not _at_or_before(anchor, self.version):
+            raise NotAcceptable("migration_dependency_missing")
+        source = metadata.view_at(self.owner, anchor)
+        offset = len(self.view) - len(source)
+        if tuple(unit for unit, _ in self.view[offset:]) != tuple(
+            unit for unit, _ in source
+        ):
+            raise NotAcceptable("migration_dependency_missing")
+        return self.view[:offset] + source
+
+    def _run(self, record, actual, path, *, partial=False):
+        source = self._receiving_source(path[0].source.anchor)
+        source_version = _version(source)
+        if _identity(source, record) != actual:
+            raise NotAcceptable("migration_dependency_missing")
+        effects, evidence, retained = {}, [], []
+        runtime = None
+        for index, step in enumerate(path):
+            selector = record, step.edge.identity
+            route = tuple(item.edge.identity for item in path[: index + 1])
+            if selector in self._prefixes:
+                memo = self._prefixes[selector].conversion
+                if memo.path != route or memo.source_version != source_version:
+                    raise NotAcceptable("migration_conflict")
+                effects = dict(memo.writes)
+                evidence, retained = list(memo.reads), list(memo.retained)
+                runtime = memo.runtime
+                continue
+            if selector in self._active:
+                raise NotAcceptable("migration_cycle")
+            old_defs = _graph_binding(step.source, actual)
+            new_defs = _graph_binding(step.target, actual)
+            if old_defs is None or new_defs is None:
+                raise NotAcceptable("migration_dependency_missing")
+            if index:
+                self._require_tail(
+                    source,
+                    record,
+                    _graph_binding(path[index - 1].target, actual),
+                    old_defs,
+                )
+            old_defs = {prop.name: prop for prop in old_defs.properties}
+            new_defs = {prop.name: prop for prop in new_defs.properties}
+            previous = {
+                slot: _DELETED if effect.value is None else effect.value
+                for slot, effect in effects.items()
+            }
+            material = _apply_detached(source, source[0][0], {}, previous)
+            # A newly created receiver can derive its binding through an
+            # ancestor. Invocation ownership always belongs to the receiver.
+            binding = _Binding(material, material, step.source, step.target)
+            scan = _Scan(
+                _Invocation(
+                    step.edge.proposal,
+                    step.edge.identity,
+                    self.runner,
+                    self.owner.database_uuid,
+                ),
+                binding,
+                mode=self.mode,
+                transaction=self.attempt if self.mode is MigrationMode.LIVE else None,
+                evidence_version=self.version,
+                origins={slot: effect.step for slot, effect in effects.items()},
+                resolve_target=self._target_reference,
+                resolve_source=(
+                    (
+                        lambda identity, concept, invocation, prior=path[index - 1].edge.identity: (
+                            self._reference_at(
+                                identity, concept, invocation, prior, source=True
+                            )
+                        )
+                    )
+                    if index
+                    else None
+                ),
+                receiving_unit=self.view[0][0],
+                reference_view=(self.view, self.tx),
+                source_capture=QueryView(source_version),
+            )
+            self._active.add(selector)
+            try:
+                converted = scan.trial(record, actual)
+            except NotAllowed:
+                raise
+            except MigrationFailed:
+                raise
+            except NotAcceptable as error:
+                raise MigrationFailed(
+                    step.edge.identity,
+                    self.view[0][0].identity,
+                    record,
+                    phase="validate",
+                    reason=error.reason,
+                ) from error
+            finally:
+                self._active.remove(selector)
+            for issue in converted.issues:
+                if issue.blocks:
+                    raise MigrationFailed(
+                        step.edge.identity,
+                        self.view[0][0].identity,
+                        record,
+                        phase="validate",
+                        reason=issue.reason,
+                        property=issue.property or None,
+                        key=issue.key,
+                    )
+            effects = {
+                slot: effect
+                for slot, effect in effects.items()
+                if _same_binding(
+                    old_defs.get(slot.property_name), new_defs.get(slot.property_name)
+                )
+            }
+            effects.update(
+                {
+                    slot: _Effect(
+                        new_defs[slot.property_name].identity, value, step.edge.identity
+                    )
+                    for slot, value in converted.owned.items()
+                }
+            )
+            evidence.extend(scan.reads)
+            retained = [
+                row
+                for row in scan.reads
+                if row.side == "source"
+                and any(
+                    issue.reason == "validator_failed"
+                    and issue.property == row.property
+                    and issue.key == row.key
+                    for issue in converted.issues
+                )
+            ]
+            if scan.runtime is not None:
+                if runtime is not None and runtime != scan.runtime:
+                    raise NotAllowed("migration_dependency_changed")
+                runtime = scan.runtime
+            memo = _Materialized(
+                record,
+                actual,
+                route,
+                path[0].source,
+                source_version,
+                step.target,
+                _frozen(effects),
+                tuple(evidence),
+                tuple(retained),
+                runtime,
+            )
+            self._prefixes[selector] = _Prefix(
+                memo, _frozen(converted.values), material
+            )
+        result = self._prefixes[record, path[-1].edge.identity].conversion
+        if partial:
+            return result
+        final = _graph_binding(path[-1].target, actual)
+        visible = _definitions(self.view, actual, self.tx)
+        self._require_tail(
+            source, record, final, replace(final, properties=tuple(visible.values()))
+        )
+        return result
+
+    @staticmethod
+    def _require_tail(source, record, before, after):
+        if not _compatible_tail(before, after):
+            raise SchemaChanged("schema_changed")
+        names = {prop.name for prop in before.properties}
+        for prop in after.properties:
+            if prop.name not in names and (
+                _raw(source, _slot(record, prop.name)) is not _ABSENT
+                or any(_entries(source, record, prop.name))
+            ):
+                raise SchemaChanged("schema_changed")
+
+    def _target_reference(self, identity, actual, scan):
+        return self._reference_at(identity, actual, scan, scan.prepared._migration)
+
+    def _reference_at(self, identity, actual, scan, epoch, *, source=False):
+        available = self._path_for(actual)
+        schema = scan.binding.source_schema if source else scan.binding.target_schema
+        limit = next(
+            (i + 1 for i, step in enumerate(available) if step.edge.identity == epoch),
+            None,
+        )
+        if limit is None and available:
+            expected = _graph_binding(schema, actual)
+            limit = next(
+                (
+                    i + 1
+                    for i in reversed(range(len(available)))
+                    if _at_or_before(available[i].target.anchor, schema.anchor)
+                    and _compatible_tail(
+                        _graph_binding(available[i].target, actual), expected
+                    )
+                ),
+                0,
+            )
+        path = _suffixed(self.view, self.tx, identity, actual, available[:limit])
+        property_values = {}
+        owned = {}
+        if path:
+            full = _suffixed(self.view, self.tx, identity, actual, available)
+            if full:
+                self._dependencies[identity] = actual, full
+            if path == full:
+                converted = self._evaluate(identity, actual, path)
+                for slot, effect in converted.writes.items():
+                    owned[slot] = effect.value
+                    if effect.value is not None:
+                        property_values[slot] = effect.value
+            else:
+                converted = None
+        else:
+            converted = None
+        if path and converted is None:
+            result = self._run(identity, actual, path, partial=True)
+            prefix = self._prefixes[identity, path[-1].edge.identity]
+            return _Result(
+                prefix.values,
+                {slot: effect.value for slot, effect in result.writes.items()},
+                borrowed_view=(prefix.physical, None),
+                borrowed_origins={
+                    slot: effect.step for slot, effect in result.writes.items()
+                },
+            )
+        physical, pending = self.view, self.tx
+        if limit is not None and limit < len(available):
+            physical = self._receiving_source(
+                available[limit].source.anchor if limit else schema.anchor
+            )
+            pending = None
+        for name in scan.properties(schema, physical, actual):
+            for key in (
+                None,
+                *(key for key, _ in _entries(physical, identity, name, pending)),
+            ):
+                slot = _slot(identity, name, key)
+                value = _raw(physical, slot, pending)
+                if slot not in owned and value is not _ABSENT:
+                    property_values[slot] = value
+        return _Result(
+            property_values,
+            owned,
+            borrowed_view=(physical, pending),
+            borrowed_origins=None
+            if converted is None
+            else {slot: effect.step for slot, effect in converted.writes.items()},
+        )
+
+    def _attach(self):
+        current = self.handle._writing()
+        if current.identity != self.attempt:
+            raise NotAllowed("migration_context_ended")
+        baseline = {} if self.tx is None else self.tx.edits
+        batch = [
+            result
+            for result in self._batch.values()
+            if (result.record, result.target.id) not in current.materialized
+        ]
+        for result in batch:
+            if _schema_identity(self.view, result.actual, self.tx) != _schema_identity(
+                self.view, result.actual, current
+            ):
+                raise NotAllowed("migration_capture_changed")
+            for row in result.reads:
+                if row.kind not in ("schema", "existence"):
+                    continue
+                before = _identity(self.view, row.record, self.tx)
+                after = _identity(self.view, row.record, current)
+                if (
+                    before != after
+                    or row.kind == "schema"
+                    and before is not _ABSENT
+                    and (
+                        _schema_identity(self.view, before, self.tx)
+                        != _schema_identity(self.view, after, current)
+                    )
+                ):
+                    raise NotAllowed("migration_capture_changed")
+            for slot in baseline.keys() | current.edits.keys():
+                if baseline.get(slot, _ABSENT) == current.edits.get(slot, _ABSENT):
+                    continue
+                if slot in result.writes or any(
+                    row.record == slot.record_id
+                    and row.property == slot.property_name
+                    and (
+                        row.kind == "keys"
+                        or row.key == QueryKey(slot.property_instance_id)
+                    )
+                    for row in result.reads
+                ):
+                    raise NotAllowed("migration_capture_changed")
+        if not batch:
+            return False
+        self.handle._tx = _receipt_batch(self.handle, current, batch)
+        return True

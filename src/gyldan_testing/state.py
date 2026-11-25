@@ -6,6 +6,7 @@ from threading import Lock, RLock
 from types import MappingProxyType
 
 from gyldan_core import DatabaseIdentity, LayerChange, NotAcceptable, NotThere, Version
+from gyldan_core.migrations import TransactionOrigin
 from gyldan_core.values import _uuid
 
 _DELETED = object()
@@ -53,6 +54,9 @@ class _Transaction:
     edits: object = field(default_factory=dict)
     stores: object = field(default_factory=dict)
     revision: int = 0
+    origin: TransactionOrigin = TransactionOrigin.EXPLICIT_USER
+    materialized: object = field(default_factory=dict)
+    owned_writes: frozenset = frozenset()
 
 
 class _Owner:

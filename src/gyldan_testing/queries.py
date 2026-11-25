@@ -28,6 +28,7 @@ from gyldan_core import (
 from gyldan_core.query import _family
 from gyldan_core.values import _uuid
 
+from ._migration_metadata import MIGRATION, heads
 from .model import _Instance
 from .schema import (
     _definitions,
@@ -142,6 +143,24 @@ class _Cursor(QueryCursor):
             raise NotThere("query_result") from error
 
 
+class _MigrationCursor(_Cursor):
+    def __init__(self, handle, capture, candidates, condition):
+        super().__init__(handle, (), {})
+        self._capture = capture
+        self._candidates = candidates
+        self._condition = condition
+
+    def __iter__(self):
+        self._handle._check()
+        from .reading import _describe
+
+        for identity, actual in self._candidates:
+            view, tx = self._capture.reader(identity)
+            if _evaluate(self._condition, identity, view, tx):
+                self._metadata[identity] = _describe(view, self._capture.tx, identity)
+                yield _Instance(self._handle, identity, actual)
+
+
 def _query(handle, concept, condition):
     _uuid(concept)
     if not isinstance(condition, Condition):
@@ -160,6 +179,14 @@ def _query(handle, concept, condition):
         and candidate in by_concept
         and _is_a(view, candidate, concept, tx)
     )
+    if _identity(view, MIGRATION, tx) is not _ABSENT:
+        capture = handle._read_capture()
+        candidates = tuple(
+            (identity, actual)
+            for actual in concepts
+            for identity in by_concept.get(actual, ())
+        )
+        return _MigrationCursor(handle, capture, candidates, condition)
     matches = tuple(
         (identity, actual)
         for actual in concepts
@@ -177,9 +204,61 @@ def _query(handle, concept, condition):
     metadata = MappingProxyType(
         {
             identity: QueryMetadata(
-                identity, actual, query_view, _version(schema), graph, actual in graph
+                identity,
+                actual,
+                query_view,
+                _version(schema),
+                graph,
+                actual in graph,
+                bool(heads(view, actual, tx)),
             )
             for identity, actual in matches
         }
     )
     return _Cursor(handle, rows, metadata)
+
+
+def _evaluate_graph(handle, selection, params):
+    from gyldan_core.graph import _evaluate, _View
+
+    class GraphView(_View):
+        def value(self, identity, prop):
+            key = (identity, prop)
+            self.reads.add(key)
+            if key not in self._values:
+                try:
+                    instance = self.handle.get_instance(identity)
+                except NotThere:
+                    self._values[key] = None
+                else:
+                    self._values[key] = instance.get_property_or(prop, None)
+            return self._values[key]
+
+    prior = handle._graph_capture
+    handle._graph_capture = handle._read_capture()
+    try:
+        view = GraphView(handle, params)
+        result = _evaluate(view, selection)
+        # A real schema transition must invalidate the relevant tracked lens
+        # even when no application record was physically edited.
+        capture = handle._graph_capture
+        if _identity(capture.view, MIGRATION, capture.tx) is not _ABSENT:
+            for identity in view.scans | set(view._concept_of.values()):
+                view.whole.update(_descriptors(capture.view, (identity,)))
+        dependencies = tuple(
+            frozenset(items)
+            for items in (view.reads, view.whole, view.inward, view.scans)
+        )
+        rows = {
+            identity: (
+                entry.concept,
+                entry.detail.value,
+                entry.values,
+                tuple((item.handle_uuid, item.change_number) for item in entry.changes),
+                entry.rules,
+            )
+            for identity, entry in result.records.items()
+        }
+        return result.version, rows, dependencies, None
+    finally:
+        handle._graph_capture = prior
