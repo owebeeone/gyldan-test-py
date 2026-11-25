@@ -59,6 +59,7 @@ from ._migration_schema import (
     _normalize_graph,
     _project_publisher,
     _same_binding,
+    _target_version,
     _unrelated_bindings,
     _validate_changed_definitions,
 )
@@ -241,16 +242,41 @@ def _runtime_identity(runner, expected_manifest):
     return digest
 
 
-def _capture_topology(handle):
-    """Capture topology and immutable committed publications under the owner lock."""
+def _capture_views(handle, *, include_retained=True, require_single_parent=False):
     if handle._fixed is not None:
         base = handle._fixed
     elif handle._storage._session.stale and handle._tx is not None:
         base = handle._tx.base
     else:
         base = _capture(handle._unit)
-    publications = {unit.identity: pub for unit, pub in base}
     scans = {handle._unit.identity: (base, False)}
+    if (
+        handle._fixed is None
+        and not handle._storage._session.stale
+        and not handle._unit.closed
+    ):
+        pending = list(handle._unit.children)
+        while pending:
+            unit = pending.pop()
+            retained_cow = unit.mode.value == "cow"
+            if retained_cow and not include_retained:
+                continue
+            if require_single_parent and len(unit.parents) > 1:
+                raise NotAcceptable(
+                    "migration_conflict", "migration requires a single parent"
+                )
+            scans[unit.identity] = (_capture(unit), retained_cow)
+            if not retained_cow:
+                pending.extend(unit.children)
+    return base, scans
+
+
+def _capture_topology(handle, *, include_retained=True):
+    """Capture topology and immutable committed publications under the owner lock."""
+    base, scans = _capture_views(
+        handle, include_retained=include_retained, require_single_parent=True
+    )
+    publications = {unit.identity: pub for unit, pub in base}
     topology = {}
 
     def remember(view):
@@ -269,24 +295,9 @@ def _capture_topology(handle):
 
     for unit, _ in base:
         remember(_project(unit, publications))
-    if (
-        handle._fixed is None
-        and not handle._storage._session.stale
-        and not handle._unit.closed
-    ):
-        pending = list(handle._unit.children)
-        while pending:
-            unit = pending.pop()
-            if len(unit.parents) > 1:
-                raise NotAcceptable(
-                    "migration_conflict", "migration requires a single parent"
-                )
-            view = _capture(unit)
+    for view, _ in scans.values():
+        if view is not base:
             remember(view)
-            retained_cow = unit.mode.value == "cow"
-            scans[unit.identity] = (view, retained_cow)
-            if unit.mode.value == "overlay":
-                pending.extend(unit.children)
     return base, scans, tuple(topology[key] for key in sorted(topology))
 
 
@@ -313,6 +324,46 @@ def _snapshot(identity, subject, view, graph):
         raise NotAcceptable("value_too_large")
     return MigrationSchemaSnapshot(
         identity, subject, _version(view), graph, sha256(encoded).digest()
+    )
+
+
+def _publication_head_conflicts(view, subject, migration, *, planned=None):
+    from ._migration_live import _path
+
+    if _identity(view, _MIGRATION_CONCEPT) is _ABSENT:
+        return ()
+    conflicts = []
+    head = _raw(view, _slot(subject, "migration_head"))
+    for actual in _affected_concepts(view, subject):
+        if head != V(migration, T.CONCEPT_INSTANCE):
+            conflicts.append((actual, None))
+            continue
+        try:
+            path = _path(view, actual, planned=planned)
+        except NotAcceptable as error:
+            if error.reason != "migration_conflict":
+                raise
+            path = ()
+        if not path or path[-1].edge.identity != migration:
+            conflicts.append((actual, None))
+    return tuple(conflicts)
+
+
+def _prepared_head_conflicts(binding, publisher, proposal, migration):
+    from ._migration_live import _Step
+    from ._migration_metadata import Transition
+
+    source = binding.source_schema
+    target = replace(
+        binding.target_schema,
+        anchor=_target_version(binding.target_schema.anchor, publisher.identity),
+    )
+    subject = proposal.subject_concept
+    head = {_slot(subject, "migration_head"): V(migration, T.CONCEPT_INSTANCE)}
+    projected = _apply_detached(binding.target, publisher, {}, head)
+    edge = Transition(migration, proposal, source, target, publisher.identity)
+    return _publication_head_conflicts(
+        projected, subject, migration, planned=_Step(edge, source, target)
     )
 
 
@@ -376,16 +427,25 @@ def _prepare(handle, proposal):
                     )
             except (NotAcceptable, NotThere) as error:
                 unreadable = error.reason
-        bindings.append(
-            _Binding(
-                source,
-                target,
-                _snapshot(next(ids), subject, source, source_graph_for_view),
-                _snapshot(next(ids), subject, target, target_graph_for_view),
-                conflicts,
-                unreadable,
-            )
+        binding = _Binding(
+            source,
+            target,
+            _snapshot(next(ids), subject, source, source_graph_for_view),
+            _snapshot(next(ids), subject, target, target_graph_for_view),
+            conflicts,
+            unreadable,
         )
+        if not conflicts and unreadable is None:
+            try:
+                binding = replace(
+                    binding,
+                    conflicts=_prepared_head_conflicts(
+                        binding, handle._unit, proposal, migration
+                    ),
+                )
+            except (NotAcceptable, NotThere) as error:
+                binding = replace(binding, unreadable=error.reason)
+        bindings.append(binding)
     prepared = _Prepared(
         proposal,
         proposal_digest(proposal),
@@ -1080,8 +1140,8 @@ def _report_rows(prepared, binding, scan):
                     Outcome.REPAIR_REQUIRED,
                     "migration_conflict",
                     True,
-                    definition.identity,
-                    definition.name,
+                    None if definition is None else definition.identity,
+                    "migration_head" if definition is None else definition.name,
                 ),
             )
         return

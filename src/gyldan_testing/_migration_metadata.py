@@ -513,7 +513,7 @@ def _effective_keys(view, identity, name):
     )
 
 
-def visible_transitions(view, actual):
+def visible_transitions(view, actual, planned=None):
     enabled = heads(view, actual)
     if not enabled:
         return (), {}
@@ -523,6 +523,8 @@ def visible_transitions(view, actual):
             subject = _field(view, identity, "concept", T.CONCEPT_INSTANCE)
             if _is_a(view, actual, subject):
                 catalog[identity] = transition(view, identity)
+    if planned is not None:
+        catalog[planned.identity] = planned
     if not set(enabled).issubset(catalog):
         raise NotAcceptable("migration_dependency_missing")
     return enabled, catalog

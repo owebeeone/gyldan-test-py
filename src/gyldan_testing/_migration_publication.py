@@ -6,12 +6,10 @@ from dataclasses import dataclass, replace
 from gyldan_core import (
     ROOT_CONCEPT_ID,
     ROOT_PROPERTY_CONCEPT_ID,
-    LayerChange,
     NotAcceptable,
     NotAllowed,
     NotThere,
     SchemaChanged,
-    Version,
     WriterBusy,
 )
 from gyldan_core import PropertyType as T
@@ -31,16 +29,20 @@ from ._migration_schema import (
     _apply_detached,
     _fallback_conflicts,
     _graph,
+    _target_version,
     _validate_changed_definitions,
 )
 from .migrations import (
     _Assessment,
     _capture_topology,
+    _capture_views,
     _manifest_digest,
     _origin_slot,
     _Prepared,
+    _publication_head_conflicts,
     _runtime_identity,
 )
+from .queries import _descriptors
 from .schema import _is_a, _slot, _validate_assignment, _validate_topology
 from .state import _DELETED, _frozen, _identity, _instances, _slots, _version
 
@@ -137,9 +139,9 @@ def _check_runtime(prepared, assessment):
         raise NotAllowed("migration_runtime_mismatch")
 
 
-def _topology(handle):
+def _topology(handle, *, include_retained=True):
     try:
-        return _capture_topology(handle)[2]
+        return _capture_topology(handle, include_retained=include_retained)[2]
     except NotAcceptable as error:
         raise _stale() from error
 
@@ -149,11 +151,11 @@ def _unit_ids(topology):
 
 
 @contextmanager
-def _reserve(handle, *, transfer=True):
+def _reserve(handle, *, transfer=True, include_retained=True):
     owner = handle._storage._session.owner
     while True:
         with owner.lock:
-            selected = _unit_ids(_topology(handle))
+            selected = _unit_ids(_topology(handle, include_retained=include_retained))
             units = tuple(owner.units[identity] for identity in selected)
         reserved = []
         try:
@@ -164,7 +166,7 @@ def _reserve(handle, *, transfer=True):
                     raise WriterBusy("writer_busy")
                 reserved.append(unit)
             with owner.lock:
-                topology = _topology(handle)
+                topology = _topology(handle, include_retained=include_retained)
             if _unit_ids(topology) != selected:
                 continue
             yield tuple(reserved), topology
@@ -268,18 +270,6 @@ def _check_pending(tx, prepared, assessment, publishing):
             or _observed_change(binding.source, row, publishing, tx, keyed)
         ):
             raise _stale()
-
-
-def _target_version(version, publisher):
-    return Version(
-        tuple(
-            LayerChange(
-                layer.handle_uuid,
-                layer.change_number + (layer.handle_uuid == publisher),
-            )
-            for layer in version.layers
-        )
-    )
 
 
 def _batch(handle, prepared, assessment, binding_ids):
@@ -399,6 +389,10 @@ def _project(tx, prepared):
             )
         ) or encode_graph(_graph(target)) != encode_graph(binding.target_schema.graph):
             raise SchemaChanged("schema_changed")
+        if _publication_head_conflicts(
+            target, prepared.proposal.subject_concept, prepared._migration
+        ):
+            raise NotAcceptable("migration_conflict")
     return (
         (publishing, replace(publication, number=publication.number + 1)),
     ) + projected[1:]
@@ -461,79 +455,77 @@ def verify(handle, tx):
         raise SchemaChanged("schema_changed") from error
 
 
-def _verify_compatible_tails(tx, views):
-    from ._migration_live import _compatible_tail
-
+def _protected_changes(tx, views):
     publisher = tx.base[0][0]
     publication = _apply_detached(tx.base, publisher, tx.created, tx.edits)[0][1]
     for source, retained in views.values():
         if retained:
             continue
-        before = _graph(source)
-        guarded = {
-            item.identity for item in before if metadata.heads(source, item.identity)
-        }
+        guarded = [
+            identity
+            for identity in _instances(source)
+            if _identity(source, identity) == ROOT_CONCEPT_ID
+            and metadata.heads(source, identity)
+        ]
         if not guarded:
             continue
         target = tuple(
             (unit, publication if unit is publisher else pub) for unit, pub in source
         )
-        if any(
-            tuple(_fallback_conflicts(source, target, actual)) for actual in guarded
-        ):
-            raise NotAcceptable("migration_conflict")
-        target_graph = _graph(target)
-        after = {item.identity: item for item in target_graph}
-        for concept in before:
-            actual = concept.identity
-            if actual not in guarded or concept == after.get(actual):
+        for actual in guarded:
+            if any(_fallback_conflicts(source, target, actual)):
+                yield source, None, None
                 continue
-            selected = after.get(actual)
-            if not _compatible_tail(concept, selected):
-                raise SchemaChanged("schema_changed")
-            _validate_changed_definitions((concept,), (selected,))
-            added = {item.name for item in selected.properties} - {
-                item.name for item in concept.properties
-            }
-            if any(
-                slot.property_name in added
-                and _identity(source, slot.record_id) == actual
-                for slot in _slots(source)
-            ):
-                raise SchemaChanged("schema_changed")
+            before = _descriptors(source, (actual,))[actual]
+            after = _descriptors(target, (actual,)).get(actual)
+            if before != after:
+                yield source, before, after
+
+
+def _verify_compatible_tails(tx, views):
+    from ._migration_live import _compatible_tail
+
+    for source, before, after in _protected_changes(tx, views):
+        if before is None:
+            raise NotAcceptable("migration_conflict")
+        if not _compatible_tail(before, after):
+            raise SchemaChanged("schema_changed")
+        _validate_changed_definitions((before,), (after,))
+        added = {item.name for item in after.properties} - {
+            item.name for item in before.properties
+        }
+        if any(
+            slot.property_name in added
+            and _identity(source, slot.record_id) == before.identity
+            for slot in _slots(source)
+        ):
+            raise SchemaChanged("schema_changed")
 
 
 @contextmanager
 def guard_direct_schema(handle, tx):
-    if (
-        tx.migration is not None
-        or _identity(tx.base, metadata.MIGRATION) != ROOT_CONCEPT_ID
-        or not any(
-            _identity(tx.base, slot.record_id, tx)
-            in (ROOT_CONCEPT_ID, ROOT_PROPERTY_CONCEPT_ID)
-            for slot in tx.edits
-        )
+    if tx.migration is not None or not any(
+        _identity(tx.base, slot.record_id)
+        in (ROOT_CONCEPT_ID, ROOT_PROPERTY_CONCEPT_ID)
+        for slot in tx.edits
     ):
         yield
         return
 
     owner = handle._storage._session.owner
     with owner.lock:
-        _, views, _ = _capture_topology(handle)
-        guarded = any(
-            metadata.heads(view, record)
-            for view, retained in views.values()
-            if not retained
-            for record in _instances(view)
-            if _identity(view, record) == ROOT_CONCEPT_ID
-        )
+        _, views = _capture_views(handle, include_retained=False)
+    try:
+        guarded = next(_protected_changes(tx, views), None) is not None
+    except (NotAcceptable, NotThere):
+        guarded = True
     if not guarded:
         yield
         return
 
-    with _reserve(handle, transfer=False):
+    with _reserve(handle, transfer=False, include_retained=False):
         with owner.lock:
-            base, views, _ = _capture_topology(handle)
+            base, views = _capture_views(handle, include_retained=False)
         if _version(base) != _version(tx.base):
             raise SchemaChanged("schema_changed")
         try:

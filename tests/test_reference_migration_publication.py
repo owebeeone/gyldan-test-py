@@ -453,3 +453,179 @@ def test_direct_tail_checks_structural_fallback_through_unchanged_overlay_graph(
     with pytest.raises(NotAcceptable, match="migration_conflict"):
         root.commit()
     assert child.get_version() == child_version
+
+
+def test_parent_split_refuses_an_overlay_head_and_preserves_its_receipt():
+    catalog, root, subject, (record, _), runner = _world()
+    child = root.create_handle(HandleEnum.OVERLAY)
+    previous_root = root.snapshot(committed=True)
+    previous_child = child.snapshot(committed=True)
+    current = child.schema(subject)[subject]
+    note = PropertyDescriptor(
+        str(uuid4()), "note", T.STRING, False, metadata.text("local")
+    )
+    local = replace(
+        _split_proposal(child, subject),
+        name="add_note",
+        script=None,
+        target_graph=(replace(current, properties=(*current.properties, note)),),
+    )
+    prepared, assessed = _assess(child, local)
+    assert assessed.eligible
+    child.start_transaction()
+    _stage(child, prepared, assessed)
+    assert child.get_instance(record).get_property("note") == metadata.text("local")
+    head = child.get_instance(subject).get_property("migration_head")
+    target = child.get_instance(head.value).get_property("target_schema").value
+    selector = f"{record}/{target}"
+    receipt = child.get_keyed_property("migration_applied", selector)
+    child.commit()
+    root_version, child_version = root.get_version(), child.get_version()
+    noted_child = child.snapshot(committed=True)
+
+    runner.converters["Split"] = _split
+    prepared = root.prepare_schema_change(_split_proposal(root, subject))
+    rows = []
+
+    def record_row(row):
+        rows.append(row)
+        return True
+
+    assessed = root.check_migrations(prepared, record_row)
+    assert assessed.complete and not assessed.eligible
+    child_id = child_version.layers[0].handle_uuid
+    assert any(
+        row.handle == child_id
+        and row.actual_concept == subject
+        and row.reason == "migration_conflict"
+        and row.blocks_publication
+        for row in rows
+    )
+    root.start_transaction()
+    original = root.transaction_info()
+    with pytest.raises(NotAllowed, match="migration_token_stale"):
+        _stage(root, prepared, assessed)
+    assert root.transaction_info() == original
+    root.rollback()
+
+    reopened = catalog.open(name="reference").get_handle("root")
+    overlay = next(
+        handle for handle in reopened.iterator() if handle.get_id() == child.get_id()
+    )
+    assert (
+        reopened.get_version() == root_version
+        and overlay.get_version() == child_version
+    )
+    assert reopened.get_instance(subject).get_property_or("migration_head") is None
+    assert overlay.get_instance(subject).get_property("migration_head") == head
+    assert overlay.get_keyed_property("migration_applied", selector) == receipt
+    with pytest.raises(NotThere, match="store_property"):
+        reopened.get_keyed_property("migration_applied", selector)
+    for view in (previous_root, previous_child, reopened, overlay, noted_child):
+        assert view.get_instance(record).get_property("seconds") == number(125)
+        with pytest.raises(NotAcceptable, match="undefined_property"):
+            view.get_instance(record).get_property("minutes")
+    assert overlay.get_instance(record).get_property("note") == metadata.text("local")
+    assert noted_child.get_instance(record).get_property("note") == metadata.text(
+        "local"
+    )
+    assert previous_child.get_instance(record).get_property_or("note") is None
+    assert not overlay.in_transaction() and not reopened.in_transaction()
+
+
+def test_publication_reports_incompatible_heads_in_concept_ancestry():
+    _, root, subject, _, runner = _world()
+    root.start_transaction()
+    sibling = root.get_concept("concept").get_concept_builder("Peer").build()
+    root.commit()
+    previous = root.schema(sibling)[sibling]
+    note = PropertyDescriptor(str(uuid4()), "note", T.STRING, False, None)
+    identity = replace(
+        _split_proposal(root, sibling),
+        name="peer_note",
+        script=None,
+        target_graph=(replace(previous, properties=(*previous.properties, note)),),
+    )
+    before, token = _assess(root, identity)
+    assert token.eligible
+    root.start_transaction()
+    _stage(root, before, token)
+    root.commit()
+
+    root.start_transaction()
+    builder = root.get_concept("concept").get_concept_builder("Mixed")
+    for parent in (subject, sibling):
+        builder.set_keyed_property("extends", parent, metadata.reference(parent))
+    mixed = builder.build()
+    root.commit()
+
+    runner.converters["Split"] = _split
+    prepared = root.prepare_schema_change(_split_proposal(root, subject))
+    rows = []
+
+    def report(row):
+        rows.append(row)
+        return True
+
+    assessed = root.check_migrations(prepared, report)
+    assert assessed.complete and not assessed.eligible
+    assert any(
+        row.actual_concept == mixed
+        and row.reason == "migration_conflict"
+        and row.blocks_publication
+        for row in rows
+    )
+
+
+@pytest.mark.parametrize("protected", [False, True])
+def test_ordinary_unrelated_schema_commit_keeps_its_captured_ancestor(protected):
+    _, root, subject, _, runner = _world(install=protected)
+    identity, settings = _settings(root)
+    if protected:
+        runner.converters["Split"] = _split
+        prepared, assessed = _assess(root, _split_proposal(root, subject))
+        root.start_transaction()
+        _stage(root, prepared, assessed)
+        root.commit()
+    child = root.create_handle(HandleEnum.OVERLAY)
+    child.start_transaction()
+    original = child.transaction_info().base
+    child.get_instance(settings.get_concept_id()).define_property(
+        "caption", T.STRING, False
+    )
+    child.get_instance(identity).set_property("caption", metadata.text("local"))
+
+    root.start_transaction()
+    root.set_store_property("status", metadata.text("independent"))
+    root.commit()
+    assert root.get_version().layers != original.layers[1:]
+    committed = child.commit()
+    assert child.get_instance(identity).get_property("caption") == metadata.text(
+        "local"
+    )
+    stored = child.at(committed)
+    assert stored.get_version().layers[1:] == original.layers[1:]
+    assert stored.get_instance(identity).get_property("caption") == metadata.text(
+        "local"
+    )
+
+
+def test_ordinary_compatible_tail_does_not_reserve_retained_cow():
+    _, root, subject, _, runner = _world()
+    runner.converters["Split"] = _split
+    prepared, assessed = _assess(root, _split_proposal(root, subject))
+    root.start_transaction()
+    _stage(root, prepared, assessed)
+    root.commit()
+    cow = root.create_handle(HandleEnum.COW)
+    retained = cow.get_version()
+    cow.start_transaction()
+    root.start_transaction()
+    root.get_instance(subject).define_property(
+        "team", T.STRING, False, metadata.text("unset")
+    )
+    root.commit()
+    assert cow.get_version() == retained
+    assert "team" in root.get_instance(subject).get_property_definitions()
+    assert "team" not in cow.get_instance(subject).get_property_definitions()
+    cow.rollback()

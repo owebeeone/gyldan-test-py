@@ -222,12 +222,19 @@ def _resolve_binding(view, edge, receivers=None):
     return _Step(edge, edge.source, edge.target)
 
 
-def _path(view, actual):
-    enabled, catalog = metadata.visible_transitions(view, actual)
+def _path(view, actual, *, planned=None):
+    enabled, catalog = metadata.visible_transitions(
+        view, actual, None if planned is None else planned.edge
+    )
     if not enabled:
         return ()
     steps = {
-        identity: _resolve_binding(view, edge) for identity, edge in catalog.items()
+        identity: (
+            planned
+            if planned is not None and identity == planned.edge.identity
+            else _resolve_binding(view, edge)
+        )
+        for identity, edge in catalog.items()
     }
     visiting, visited = set(), set()
 

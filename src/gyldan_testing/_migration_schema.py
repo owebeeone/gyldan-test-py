@@ -6,10 +6,12 @@ from gyldan_core import (
     ROOT_CONCEPT_ID,
     ROOT_PROPERTY_CONCEPT_ID,
     ConceptDescriptor,
+    LayerChange,
     NotAcceptable,
     PropertyDescriptor,
     PropertyType,
     PropertyValue,
+    Version,
 )
 from gyldan_core.migrations import encode_graph
 from gyldan_core.values import _text, _uuid
@@ -248,6 +250,18 @@ def _apply_detached(view, owner, created, edits):
             )
         result.append((unit, publication))
     return tuple(result)
+
+
+def _target_version(version, publisher):
+    return Version(
+        tuple(
+            LayerChange(
+                layer.handle_uuid,
+                layer.change_number + (layer.handle_uuid == publisher),
+            )
+            for layer in version.layers
+        )
+    )
 
 
 def _project_publisher(view, proposal):
