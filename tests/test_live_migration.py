@@ -9,6 +9,7 @@ from gyldan_core import (
     LayerChange,
     Look,
     MigrationFailed,
+    NotAcceptable,
     NotAllowed,
     NotThere,
     PropertyDescriptor,
@@ -425,6 +426,128 @@ def test_overlay_persists_equal_output_and_keeps_untouched_inheritance():
     root.get_instance(record).remove_property("minutes")
     root.commit()
     assert child.get_instance(record).get_property("minutes") == number(2)
+
+
+@pytest.mark.parametrize(
+    "edit",
+    [
+        "scalar",
+        "typed_slot",
+        "key_set",
+        "schema",
+        "existence",
+        "different_key",
+        "later",
+        "born_after",
+        "unchanged",
+    ],
+)
+def test_overlay_receipt_checks_causal_reference_evidence_at_its_cutover(edit):
+    catalog, root, subject, (record, _), runner = _world()
+    settings_id, settings = _settings(root)
+    settings_kind = settings.get_concept_id()
+    root.start_transaction()
+    definition = root.get_instance(settings_kind).define_property(
+        "labels", T.STRING, False
+    )
+    root.get_instance(definition).set_property("shape", metadata.text("map"))
+    settings.set_property("notes", metadata.text("root"))
+    settings.set_keyed_property("labels", True, metadata.text("flag"))
+    settings.set_keyed_property("labels", 1, metadata.text("integer"))
+    root.commit()
+    child = None if edit == "born_after" else root.create_handle(HandleEnum.OVERLAY)
+    differs = edit in {"scalar", "typed_slot", "key_set", "schema", "existence"}
+    if differs or edit == "different_key":
+        child.start_transaction()
+        local = child.get_instance(settings_id)
+        if edit == "existence":
+            settings_id = child.get_instance(settings_kind).create_instance()
+        elif edit == "schema":
+            child.get_instance(settings_kind).define_property(
+                "notes", T.STRING, False, metadata.text("overlay")
+            )
+        elif edit in ("typed_slot", "key_set"):
+            local.remove_keyed_property("labels", True)
+        elif edit == "different_key":
+            local.set_keyed_property("labels", 1, metadata.text("different integer"))
+        else:
+            local.set_property("notes", metadata.text("overlay"))
+        child.commit()
+
+    def split(old, new):
+        _split(old, new)
+        try:
+            config = old.reference(settings_id)
+        except NotThere:
+            assert edit == "existence"
+            return
+        if edit == "existence":
+            changed = True
+        elif edit == "schema":
+            graph = next(
+                item for item in config.schema.graph if item.identity == settings_kind
+            )
+            changed = (
+                next(item for item in graph.properties if item.name == "notes").default
+                is not None
+            )
+        elif edit == "key_set":
+            changed = len(config.keys("labels")) == 1
+        elif edit in ("typed_slot", "different_key"):
+            changed = config.get("labels", True) is None
+        else:
+            changed = config.get("notes") == metadata.text("overlay")
+        if changed:
+            new.set("minutes", number(70))
+
+    runner.converters["Split"] = split
+    transition = _publish_fixture(
+        root,
+        _proposal(
+            root, subject, "split", add=("minutes", "remainder"), drop=("seconds",)
+        ),
+    )
+    if child is None:
+        child = root.create_handle(HandleEnum.OVERLAY)
+    if differs:
+        assert child.get_instance(record).get_property("minutes") == number(70)
+        child.rollback()
+    assert root.get_instance(record).get_property("minutes") == number(2)
+    root.commit()
+    if edit in ("later", "born_after"):
+        child.start_transaction()
+        child.get_instance(settings_id).set_property("notes", metadata.text("overlay"))
+        child.commit()
+    calls = len(runner.calls)
+    expected = number(70 if differs else 2)
+    child_id = child.get_version().layers[0].handle_uuid
+    migration = root.get_instance(transition)
+    target = (
+        migration.get_property("target_schema").value
+        if edit == "born_after"
+        else root.get_instance(migration.get_keyed_property("bindings", child_id).value)
+        .get_property("target_schema")
+        .value
+    )
+    selector = f"{record}/{target}"
+    assert child.get_instance(record).get_property("minutes") == expected
+    if differs:
+        assert child.in_transaction() and len(runner.calls) == calls + 1
+        accepted = child.get_keyed_property("migration_applied", selector)
+        child.commit()
+    else:
+        assert not child.in_transaction() and len(runner.calls) == calls
+    root_again = catalog.open(name="reference").get_handle("root")
+    reopened = next(
+        handle for handle in root_again.iterator() if handle.get_id() == child.get_id()
+    )
+    assert reopened.get_instance(record).get_property("minutes") == expected
+    assert not reopened.in_transaction() and len(runner.calls) == calls + differs
+    if differs:
+        assert reopened.get_keyed_property("migration_applied", selector) == accepted
+    else:
+        with pytest.raises(NotThere, match="store_property"):
+            reopened.get_keyed_property("migration_applied", selector)
 
 
 @pytest.mark.parametrize("remove", [False, True])
@@ -906,6 +1029,202 @@ def test_reference_reads_exact_detached_prefix_and_finish_as_one_batch():
     assert root.get_instance(second).get_property("duration") == number(187)
     assert len(runner.calls) == 4
     root.commit()
+
+
+def _publish_duration_chain(root, subject, reference_definition=None, *, between=None):
+    split = _proposal(
+        root, subject, "split", add=("minutes", "remainder"), drop=("seconds",)
+    )
+    if reference_definition is not None:
+        (target,) = split.target_graph
+        graph = (
+            replace(target, properties=(*target.properties, reference_definition)),
+        )
+        split = replace(split, target_graph=graph)
+    first = _publish_fixture(root, split)
+    fixed = root.snapshot(committed=True)
+    if between is not None:
+        between()
+    final = _publish_fixture(
+        root,
+        _proposal(
+            root,
+            subject,
+            "combine",
+            add=("duration",),
+            drop=("minutes", "remainder"),
+            depends_on=(first,),
+        ),
+    )
+    return first, final, fixed
+
+
+@pytest.mark.parametrize("late_overlay", [False, True])
+def test_intermediate_target_ordinary_reference_uses_invoking_epoch(late_overlay):
+    _, root, subject, (record, peer), runner = _world()
+    config_id, config = _settings(root)
+    kind = config.get_concept_id()
+    root.start_transaction()
+    field = root.get_instance(kind).define_property("labels", T.STRING, False)
+    root.get_instance(field).set_property("shape", metadata.text("map"))
+    config.set_property("notes", metadata.text("early"))
+    config.set_keyed_property("labels", "old", metadata.text("earlier"))
+    root.get_instance(peer).set_property("title", metadata.text("peer early"))
+    root.commit()
+    config_ref = PropertyDescriptor(
+        str(uuid4()),
+        "config",
+        T.CONCEPT_INSTANCE,
+        False,
+        None,
+        (
+            ("shape", metadata.text("reference")),
+            ("target_concept", metadata.reference(kind)),
+        ),
+    )
+    receiver = root
+
+    def create_receiver():
+        nonlocal receiver
+        receiver = root.create_handle(HandleEnum.OVERLAY)
+        receiver.start_transaction()
+        receiver.get_instance(config_id).set_property("offset", number(77))
+        receiver.commit()
+
+    _, _, fixed = _publish_duration_chain(
+        root,
+        subject,
+        config_ref,
+        between=create_receiver if late_overlay else None,
+    )
+    root.start_transaction()
+    config.set_property("notes", metadata.text("much later"))
+    config.remove_keyed_property("labels", "old")
+    config.set_keyed_property("labels", "new", metadata.text("current"))
+    late = root.get_instance(kind).create_instance()
+    root.commit()
+    observations = []
+
+    def split(old, new):
+        _split(old, new)
+        if old.uuid == record:
+            causal = old.reference(config_id).get("notes").value
+            target = new.reference(config_id)
+            observations.append((causal, target.get("notes").value))
+            assert tuple(key.value for key in target.keys("labels")) == ("old",)
+            assert target.get("offset") == number(0)
+            assert new.reference(peer).get("title") == metadata.text("peer early")
+            with pytest.raises(NotAcceptable, match="invisible_reference"):
+                new.set("config", metadata.reference(late))
+            with pytest.raises(NotThere, match="reference"):
+                new.reference(late)
+            new.set("config", metadata.reference(config_id))
+            new.set("minutes", number(len(target.get("notes").value)))
+            new.set("remainder", number(0))
+
+    def combine(old, new):
+        if old.uuid == record:
+            config = new.reference(config_id)
+            assert config.get("notes") == metadata.text("much later")
+            assert config.get("offset") == number(77 if late_overlay else 0)
+            assert tuple(key.value for key in config.keys("labels")) == ("new",)
+            assert config.get("labels", "old") is None
+            assert new.reference(late).uuid == late
+            assert old.get("config") == metadata.reference(config_id)
+            new.set("config", metadata.reference(late))
+        new.set(
+            "duration",
+            number(60 * old.get("minutes").value + old.get("remainder").value),
+        )
+
+    runner.converters.update(Split=split, Combine=combine)
+    receiver.start_transaction()
+    attempt = receiver.transaction_info()
+    condition = Condition.leaf("duration", Predicate.one_of((number(300),)))
+    assert [row.get_instance_id() for row in receiver.find(subject, condition)] == [
+        record
+    ]
+    assert receiver.get_instance(record).get_property("duration") == number(300)
+    assert receiver.get_instance(record).get_property("config") == metadata.reference(
+        late
+    )
+    assert receiver.transaction_info() == attempt and observations == [
+        ("early", "early")
+    ]
+    assert fixed.get_instance(config_id).get_property("notes") == metadata.text("early")
+    receiver.rollback()
+
+
+@pytest.mark.parametrize("later_edit", [False, True])
+def test_delayed_reference_cursor_reuses_exact_accepted_prefix(later_edit):
+    _, root, subject, (record, peer), runner = _world()
+    settings_id, settings = _settings(root)
+    first, final, _ = _publish_duration_chain(root, subject)
+    external = 7
+
+    def split(old, new):
+        if old.uuid == peer:
+            assert new.reference(settings_id).get("offset") == number(0)
+            minutes = external
+        else:
+            minutes = new.reference(peer).get("minutes").value
+        new.set("minutes", number(minutes))
+        new.set("remainder", number(1 if old.uuid == record else 0))
+
+    def combine(old, new):
+        new.set(
+            "duration",
+            number(60 * old.get("minutes").value + old.get("remainder").value),
+        )
+
+    runner.converters.update(Split=split, Combine=combine)
+    root.start_transaction()
+    delayed = iter(
+        root.find(subject, Condition.leaf("duration", Predicate.one_of((number(421),))))
+    )
+    if later_edit:
+        settings.set_property("offset", number(55))
+    attempt = root.transaction_info()
+    assert root.get_instance(peer).get_property("duration") == number(420)
+    external = 8
+    assert [row.get_instance_id() for row in delayed] == [record]
+    assert root.get_instance(record).get_property("duration") == number(421)
+    assert root.get_instance(peer).get_property("duration") == number(420)
+    assert root.transaction_info() == attempt
+    assert sorted((call.record, call.migration) for call in runner.calls) == sorted(
+        (identity, step) for identity in (record, peer) for step in (first, final)
+    )
+    assert all(call.transaction == attempt.attempt for call in runner.calls)
+    assert len({call.source_capture for call in runner.calls}) == 1
+    target = root.get_instance(first).get_property("target_schema").value
+    with pytest.raises(NotThere, match="store_property"):
+        root.get_keyed_property("migration_applied", f"{peer}/{target}")
+    root.rollback()
+
+
+def test_intermediate_target_ignores_receipt_newer_than_its_exact_view():
+    _, root, subject, (record, peer), runner = _world()
+
+    def split(old, new):
+        _split(old, new)
+        if old.uuid == record:
+            earlier_peer = new.reference(peer)
+            assert earlier_peer.get("minutes") == number(3)
+
+    def combine(old, new):
+        new.set(
+            "duration",
+            number(60 * old.get("minutes").value + old.get("remainder").value),
+        )
+
+    def commit_peer():
+        assert root.get_instance(peer).get_property("minutes") == number(3)
+        root.commit()
+
+    runner.converters.update(Split=split, Combine=combine)
+    _publish_duration_chain(root, subject, between=commit_peer)
+    assert root.get_instance(record).get_property("duration") == number(125)
+    root.rollback()
 
 
 @pytest.mark.parametrize("nested", [False, True])

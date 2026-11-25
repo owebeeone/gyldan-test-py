@@ -17,6 +17,7 @@ from gyldan_core import (
     NotAcceptable,
     NotAllowed,
     PropertyDescriptor,
+    QueryKey,
     Version,
 )
 from gyldan_core import PropertyType as T
@@ -24,15 +25,18 @@ from gyldan_core import PropertyValue as V
 from gyldan_core.builtins import NAME_VALIDATOR_JSON
 from gyldan_core.migrations import (
     MigrationProposal,
+    MigrationReadEvidence,
     MigrationSchemaSnapshot,
     PythonMigrationScript,
     ValidatorRetention,
     canonical_json,
     encode_graph,
+    encode_key,
+    encode_read,
     encode_version,
     parse_canonical_json,
 )
-from gyldan_core.values import _key, _uuid
+from gyldan_core.values import _key, _text, _uuid
 
 from .schema import _is_a, _parents, _slot, _validate_topology
 from .state import _ABSENT, _identity, _instances, _project, _raw, _slots, _version
@@ -554,6 +558,56 @@ def receipt_store_key(identity, target_schema):
     return "migration_applied", _key(f"{identity}/{target_schema}")
 
 
+def _read_key(encoded):
+    if encoded == ["none"]:
+        return QueryKey(None)
+    kind, value = encoded
+    if kind == "integer":
+        value = _decimal(value)
+    elif kind == "float":
+        value = struct.unpack(">d", bytes.fromhex(value))[0]
+    key = QueryKey(value)
+    if encode_key(key) != encoded:
+        raise _invalid()
+    return key
+
+
+def source_evidence(reads, path, owner, primary):
+    for item in reads:
+        try:
+            if item["side"] == "target" or item["record"] == primary:
+                continue
+            row = MigrationReadEvidence(
+                _uuid(item["handle"]),
+                _version_value(item["version"]),
+                _uuid(item["record"]),
+                None if item["definition"] is None else _uuid(item["definition"]),
+                _text(item["property"]),
+                _read_key(item["key"]),
+                item["kind"],
+                _uuid(item["step"]),
+                item["side"],
+                _digest(item["digest"]),
+            )
+            if (
+                row.handle != owner
+                or row.step not in path
+                or row.side != "source"
+                or row.kind not in ("existence", "schema", "slot", "keys")
+                or encode_read(row) != item
+            ):
+                raise _invalid()
+        except (
+            LookupError,
+            TypeError,
+            ValueError,
+            struct.error,
+            NotAcceptable,
+        ) as error:
+            raise _invalid() from error
+        yield row
+
+
 def receipt(view, identity, target_schema, tx=None):
     unit, publication = view[0]
     key = receipt_store_key(identity, target_schema)
@@ -579,11 +633,12 @@ def receipt(view, identity, target_schema, tx=None):
     if kind not in ("created", "converted") or bool(path) != (kind == "converted"):
         raise _invalid()
     _digest(_field(view, pointer.value, "writes_digest", T.STRING, tx))
-    for field in ("read_set", "retained"):
-        if not isinstance(
-            parse_canonical_json(_field(view, pointer.value, field, T.STRING, tx)), list
-        ):
-            raise _invalid()
+    reads, retained = (
+        parse_canonical_json(_field(view, pointer.value, field, T.STRING, tx))
+        for field in ("read_set", "retained")
+    )
+    if not isinstance(reads, list) or not isinstance(retained, list):
+        raise _invalid()
     if kind == "converted":
         source = _field(view, pointer.value, "source_schema", T.CONCEPT_INSTANCE, tx)
         _require_record(view, source, SCHEMA)
@@ -594,4 +649,4 @@ def receipt(view, identity, target_schema, tx=None):
         )
         if version.layers[0].handle_uuid != unit.identity:
             raise _invalid()
-    return pointer.value, kind, path
+    return pointer.value, kind, path, reads

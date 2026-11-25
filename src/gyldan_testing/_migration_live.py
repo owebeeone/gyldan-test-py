@@ -113,6 +113,14 @@ def _same_observations(view, before, after, result):
     before, after = _observation_tx(before), _observation_tx(after)
     records, schemas, slots, keys = {}, {result.actual}, set(result.writes), set()
     for row in result.reads:
+        if (
+            row.record != result.record
+            and row.side == "target"
+            and row.step != result.terminal_step
+        ):
+            # Intermediate target references are read at the committed edge
+            # target. Pending terminal edits cannot change those observations.
+            continue
         if row.record not in records:
             actual = _identity(view, row.record, before)
             if actual != _identity(view, row.record, after):
@@ -189,12 +197,14 @@ class _Materialized:
     mode: str = "converted"
     captured: object = None
     dependencies: frozenset = frozenset()
+    terminal_step: str | None = None
 
 
 @dataclass(frozen=True)
 class _Attached:
     materialized: _Materialized
     receipt: str
+    prefixes: tuple = ()
 
 
 @dataclass(frozen=True)
@@ -285,24 +295,25 @@ def _path(view, actual):
     return complete[0]
 
 
-def _had_local_input(view, layer, record, actual, step):
-    unit, current = layer[0]
+def _step_cutoff(owner, view, layer, step):
+    unit, _ = layer[0]
     binding = metadata.binding(view, step.edge, unit.identity)
     if binding is not None:
         source, target = binding
         coordinate = source.anchor.layers[0]
-        publication = unit.envelope.history.get(coordinate.change_number)
-        if (
-            coordinate.handle_uuid != unit.identity
-            or publication is None
-            or not _at_or_before(source.anchor, _version(layer))
+        if coordinate.handle_uuid != unit.identity or not _at_or_before(
+            source.anchor, _version(layer)
         ):
             raise NotAcceptable("migration_dependency_missing")
-    elif _at_or_before(step.edge.target.anchor, _version(unit.initial_parent)):
-        return False
-    else:
-        source, target = step.edge.source, step.edge.target
-        publication = current
+        return source, target, metadata.view_at(owner, source.anchor), True
+    if _at_or_before(step.edge.target.anchor, _version(unit.initial_parent)):
+        return None
+    return step.edge.source, step.edge.target, layer, False
+
+
+def _had_local_input(cutoff, record, actual, step):
+    source, target, captured, assessed = cutoff
+    _, publication = captured[0]
     names = {
         prop.name
         for captured, selected in (
@@ -317,39 +328,94 @@ def _had_local_input(view, layer, record, actual, step):
         slot.record_id == record and slot.property_name in names
         for slot in publication.slots
     )
-    if local and binding is None:
+    if local and not assessed:
         raise NotAcceptable("migration_dependency_missing")
     return local
 
 
-def _already_current(view, tx, record, actual, steps):
+def _source_observation_changed(captured, row):
+    ancestor = captured[1:]
+    actual = _identity(captured, row.record)
+    if actual != _identity(ancestor, row.record):
+        return True
+    if actual is _ABSENT or row.kind == "existence":
+        return False
+    if row.kind == "schema":
+        return _schema_identity(captured, actual, None) != _schema_identity(
+            ancestor, actual, None
+        )
+    definition = _definitions(captured, actual).get(row.property)
+    if definition != _definitions(ancestor, actual).get(row.property):
+        return True
+    if definition is None:
+        return False
+    if row.kind == "slot":
+        slot = _slot(row.record, row.property, row.key)
+        return _origin_slot(captured, slot) != _origin_slot(ancestor, slot)
+
+    def key_origins(view):
+        return {
+            QueryKey(key): _origin_slot(view, _slot(row.record, row.property, key))[1]
+            for key, _ in _entries(view, row.record, row.property)
+        }
+
+    return key_origins(captured) != key_origins(ancestor)
+
+
+def _inherited_observations_match(reads, path, layer, record, cutoffs):
+    for row in metadata.source_evidence(reads, path, layer[0][0].identity, record):
+        for _, _, captured, assessed in cutoffs.get(row.step, ()):
+            if _source_observation_changed(captured, row):
+                if not assessed:
+                    raise NotAcceptable("migration_dependency_missing")
+                return False
+    return True
+
+
+def _already_current(owner, view, tx, record, actual, steps):
     step = steps[-1]
-    applied_here = tx
+    cutoffs = {}
     for index in range(len(view)):
         layer = view[index:]
         binding = _resolve_binding(view, step.edge, layer)
-        applied = metadata.receipt(layer, record, binding.target.id, applied_here)
+        applied = metadata.receipt(
+            layer, record, binding.target.id, tx if not index else None
+        )
         if applied is not None:
-            _, kind, path = applied
-            if kind == "converted" and path[-1] != step.edge.identity:
+            _, kind, path, reads = applied
+            if kind == "created" or not index:
+                if kind == "converted" and path[-1] != step.edge.identity:
+                    raise NotAcceptable("invalid_migration")
+                return True
+            predecessor = len(steps) - len(path)
+            if predecessor < 0 or path != tuple(
+                item.edge.identity for item in steps[predecessor:]
+            ):
                 raise NotAcceptable("invalid_migration")
-            return True
+            if predecessor and not _already_current(
+                owner, view, tx, record, actual, steps[:predecessor]
+            ):
+                return False
+            return _inherited_observations_match(reads, path, layer, record, cutoffs)
         # Only local data present in the approved source capture can block
         # an inherited receipt. An ordinary target edit stays in its epoch.
-        if len(layer) > 1 and any(
-            _had_local_input(view, layer, record, actual, prior) for prior in steps
-        ):
-            return False
-        applied_here = None
+        if len(layer) == 1:
+            break
+        for prior in steps:
+            cutoff = _step_cutoff(owner, view, layer, prior)
+            if cutoff is not None:
+                if _had_local_input(cutoff, record, actual, prior):
+                    return False
+                cutoffs.setdefault(prior.edge.identity, []).append(cutoff)
     return False
 
 
-def _suffixed(view, tx, record, actual, path):
+def _suffixed(owner, view, tx, record, actual, path):
     latest = next(
         (
             index
             for index in reversed(range(len(path)))
-            if _already_current(view, tx, record, actual, path[: index + 1])
+            if _already_current(owner, view, tx, record, actual, path[: index + 1])
         ),
         -1,
     )
@@ -420,7 +486,7 @@ def refresh_receipts(tx):
     return replace(tx, edits=_frozen(edits))
 
 
-def _receipt_batch(handle, tx, materializations):
+def _receipt_batch(handle, tx, materializations, prefixes=None):
     owner = handle._storage._session.owner
     created, edits, stores = dict(tx.created), dict(tx.edits), dict(tx.stores)
     applied = dict(tx.materialized)
@@ -434,7 +500,12 @@ def _receipt_batch(handle, tx, materializations):
         stores[metadata.receipt_store_key(result.record, result.target.id)] = (
             metadata.reference(identity)
         )
-        applied[result.record, result.target.id] = _Attached(result, identity)
+        earlier = (
+            tuple(prefixes[result.record, step] for step in result.path[:-1])
+            if prefixes is not None
+            else ()
+        )
+        applied[result.record, result.target.id] = _Attached(result, identity, earlier)
     return refresh_receipts(
         replace(
             tx,
@@ -538,7 +609,9 @@ class ReadCapture:
             raise NotThere("instance")
         if record in self.results or self.tx is not None and record in self.tx.created:
             return False
-        path = _suffixed(self.view, self.tx, record, actual, self._path_for(actual))
+        path = _suffixed(
+            self.owner, self.view, self.tx, record, actual, self._path_for(actual)
+        )
         if not path:
             return False
         implicit = False
@@ -631,9 +704,18 @@ class ReadCapture:
             raise NotAcceptable("migration_dependency_missing")
         return self.view[:offset] + source
 
+    def _receiving_target(self, anchor):
+        exact = self._receiving_source(anchor)
+        boundary = len(exact) - len(anchor.layers)
+        # Keep receiver identities while excluding data written in layers
+        # created after this target epoch.
+        prefix = tuple((unit, unit.envelope.history[0]) for unit, _ in exact[:boundary])
+        return prefix + exact[boundary:]
+
     def _run(self, record, actual, path, *, prefix_only=False):
         source = self._receiving_source(path[0].source.anchor)
         source_version = _version(source)
+        terminal_step = self._path_for(actual)[-1].edge.identity
         if _identity(source, record) != actual:
             raise NotAcceptable("migration_dependency_missing")
         effects, evidence, retained = {}, [], []
@@ -642,8 +724,15 @@ class ReadCapture:
         for index, step in enumerate(path):
             selector = record, step.edge.identity
             route = tuple(item.edge.identity for item in path[: index + 1])
-            if selector in self._prefixes:
-                memo = self._prefixes[selector].conversion
+            prefix = self._prefixes.get(selector)
+            if prefix is None and self.mode is MigrationMode.LIVE:
+                prefix = self._accepted_prefix(
+                    record, actual, step, route, source_version
+                )
+                if prefix is not None:
+                    self._prefixes[selector] = prefix
+            if prefix is not None:
+                memo = prefix.conversion
                 if memo.path != route or memo.source_version != source_version:
                     raise NotAcceptable("migration_conflict")
                 effects = dict(memo.writes)
@@ -674,6 +763,11 @@ class ReadCapture:
             # A newly created receiver can derive its binding through an
             # ancestor. Invocation ownership always belongs to the receiver.
             binding = _Binding(material, material, step.source, step.target)
+            reference_view = (
+                (self.view, self.tx)
+                if step.edge.identity == terminal_step
+                else (self._receiving_target(step.target.anchor), None)
+            )
             scan = _Scan(
                 _Invocation(
                     step.edge.proposal,
@@ -698,7 +792,7 @@ class ReadCapture:
                     else None
                 ),
                 receiving_unit=self.view[0][0],
-                reference_view=(self.view, self.tx),
+                reference_view=reference_view,
                 source_capture=QueryView(source_version),
             )
             self._active.add(selector)
@@ -773,6 +867,7 @@ class ReadCapture:
                 runtime,
                 captured=self.tx,
                 dependencies=frozenset(dependencies),
+                terminal_step=terminal_step,
             )
             self._prefixes[selector] = _Prefix(
                 memo, _frozen(converted.values), material
@@ -823,45 +918,55 @@ class ReadCapture:
                 ),
                 0,
             )
-        path = _suffixed(self.view, self.tx, identity, actual, available[:limit])
+        prefix_view, prefix_tx = (self.view, self.tx) if source else scan.reference_view
+        path = _suffixed(
+            self.owner, prefix_view, prefix_tx, identity, actual, available[:limit]
+        )
         property_values = {}
         owned = {}
         if path:
-            full = _suffixed(self.view, self.tx, identity, actual, available)
+            full = _suffixed(
+                self.owner, self.view, self.tx, identity, actual, available
+            )
+            dependencies.add((identity, path[-1].target.id))
             if full:
-                dependencies.add((identity, full[-1].target.id))
                 self._dependencies[identity] = actual, full
             if path == full:
                 converted = self._evaluate(identity, actual, path)
-                for slot, effect in converted.writes.items():
-                    owned[slot] = effect.value
-                    if effect.value is not None:
-                        property_values[slot] = effect.value
             else:
-                converted = None
+                converted = self._run(identity, actual, path, prefix_only=True)
+                if source:
+                    prefix = self._prefixes[identity, path[-1].edge.identity]
+                    return _Result(
+                        prefix.values,
+                        {
+                            slot: effect.value
+                            for slot, effect in converted.writes.items()
+                        },
+                        borrowed_view=(prefix.physical, None),
+                        borrowed_origins={
+                            slot: effect.step
+                            for slot, effect in converted.writes.items()
+                        },
+                    )
+            for slot, effect in converted.writes.items():
+                owned[slot] = effect.value
+                if effect.value is not None:
+                    property_values[slot] = effect.value
         else:
             if available and self.tx is not None:
                 key = identity, available[-1].target.id
                 if key in self.tx.materialized:
                     dependencies.add(key)
             converted = None
-        if path and converted is None:
-            result = self._run(identity, actual, path, prefix_only=True)
-            prefix = self._prefixes[identity, path[-1].edge.identity]
-            return _Result(
-                prefix.values,
-                {slot: effect.value for slot, effect in result.writes.items()},
-                borrowed_view=(prefix.physical, None),
-                borrowed_origins={
-                    slot: effect.step for slot, effect in result.writes.items()
-                },
-            )
-        physical, pending = self.view, self.tx
-        if limit is not None and limit < len(available):
-            physical = self._receiving_source(
-                available[limit].source.anchor if limit else schema.anchor
-            )
-            pending = None
+        physical, pending = scan.reference_view
+        if source:
+            physical, pending = self.view, self.tx
+            if limit is not None and limit < len(available):
+                physical = self._receiving_source(
+                    available[limit].source.anchor if limit else schema.anchor
+                )
+                pending = None
         for name in scan.properties(schema, physical, actual):
             for key in (
                 None,
@@ -894,11 +999,32 @@ class ReadCapture:
                 raise NotAllowed("migration_capture_changed")
         if not batch:
             return False
-        self.handle._tx = _receipt_batch(self.handle, current, batch)
+        self.handle._tx = _receipt_batch(self.handle, current, batch, self._prefixes)
         return True
 
+    def _accepted_prefix(self, record, actual, step, route, source_version):
+        target = self._path_for(actual)[-1].target.id
+        attached = self.handle._tx.materialized.get((record, target))
+        if attached is None:
+            return None
+        for prefix in attached.prefixes:
+            result = prefix.conversion
+            if result.target.id == step.target.id:
+                if result.path != route or result.source_version != source_version:
+                    raise NotAllowed("migration_capture_changed")
+                self._check_accepted(result)
+                return prefix
+        return None
+
     def _check_accepted(self, result):
-        accepted = self.handle._tx.materialized
+        accepted = {
+            (memo.record, memo.target.id): memo
+            for attached in self.handle._tx.materialized.values()
+            for memo in (
+                attached.materialized,
+                *(item.conversion for item in attached.prefixes),
+            )
+        }
         captured = {} if self.tx is None else self.tx.materialized
         pending, checked = [result], set()
         while pending:
@@ -910,7 +1036,5 @@ class ReadCapture:
             if not _same_observations(self.view, item.captured, self.tx, item):
                 raise NotAllowed("migration_capture_changed")
             pending.extend(
-                accepted[key].materialized
-                for key in item.dependencies
-                if key in accepted
+                accepted[key] for key in item.dependencies if key in accepted
             )

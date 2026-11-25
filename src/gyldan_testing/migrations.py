@@ -522,7 +522,10 @@ class _Record:
         )
 
     def _existence(self):
-        actual, origin = _visible_record(self._view, self._id)
+        view, tx = (self._view, None)
+        if self._result is not None and self._result.borrowed_view is not None:
+            view, tx = self._result.borrowed_view
+        actual, origin = _visible_record(view, self._id, tx)
         self._evidence("existence", [actual, origin])
 
     @property
