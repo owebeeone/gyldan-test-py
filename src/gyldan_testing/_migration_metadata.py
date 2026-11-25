@@ -32,7 +32,7 @@ from gyldan_core.migrations import (
     encode_version,
     parse_canonical_json,
 )
-from gyldan_core.values import _uuid
+from gyldan_core.values import _key, _uuid
 
 from .schema import _is_a, _parents, _slot, _validate_topology
 from .state import _ABSENT, _identity, _instances, _project, _raw, _slots, _version
@@ -550,9 +550,13 @@ def binding(view, edge, owner_id):
     return source, target
 
 
+def receipt_store_key(identity, target_schema):
+    return "migration_applied", _key(f"{identity}/{target_schema}")
+
+
 def receipt(view, identity, target_schema, tx=None):
     unit, publication = view[0]
-    key = ("migration_applied", f"{identity}/{target_schema}")
+    key = receipt_store_key(identity, target_schema)
     pointer = tx.stores.get(key) if tx is not None else None
     if pointer is None and key in publication.stores:
         pointer = publication.stores[key][-1][1]

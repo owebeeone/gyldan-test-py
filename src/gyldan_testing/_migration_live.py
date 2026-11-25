@@ -431,7 +431,7 @@ def _receipt_batch(handle, tx, materializations):
         for slot, effect in result.writes.items():
             edits[slot] = _DELETED if effect.value is None else effect.value
             retained_writes.add(slot)
-        stores[("migration_applied", f"{result.record}/{result.target.id}")] = (
+        stores[metadata.receipt_store_key(result.record, result.target.id)] = (
             metadata.reference(identity)
         )
         applied[result.record, result.target.id] = _Attached(result, identity)

@@ -10,6 +10,7 @@ from gyldan_core import (
     Look,
     MigrationFailed,
     NotAllowed,
+    NotThere,
     PropertyDescriptor,
     SchemaChanged,
     Version,
@@ -757,6 +758,66 @@ def test_records_created_after_transition_get_a_current_epoch_receipt():
     root.commit()
     assert root.get_instance(record).get_property("remainder") == number(9)
     assert not runner.calls and not root.in_transaction()
+
+
+@pytest.mark.parametrize("kind", ["converted", "created"])
+def test_applied_receipt_uses_the_ordinary_handle_local_store(kind):
+    catalog, root, subject, (old, _), runner = _world()
+    runner.converters["Split"] = _split
+    edge = _publish_fixture(
+        root,
+        _proposal(
+            root, subject, "split", add=("minutes", "remainder"), drop=("seconds",)
+        ),
+    )
+    target = root.get_instance(edge).get_property("target_schema").value
+    child = root.create_handle(HandleEnum.OVERLAY)
+
+    def pointer(handle, record):
+        return handle.get_keyed_property("migration_applied", f"{record}/{target}")
+
+    def assert_absent(handle, record):
+        with pytest.raises(NotThere, match="store_property"):
+            pointer(handle, record)
+
+    def stage():
+        if kind == "converted":
+            assert root.get_instance(old).get_property("minutes") == number(2)
+            return old
+        root.start_transaction()
+        builder = root.get_instance(subject).get_concept_builder("")
+        builder.set_property("minutes", number(2))
+        builder.set_property("remainder", number(5))
+        return builder.build()
+
+    assert_absent(root, old)
+    rolled_back_record = stage()
+    rolled_back = pointer(root, rolled_back_record)
+    assert_absent(child, rolled_back_record)
+    receipt = root.get_instance(rolled_back.value)
+    assert receipt.get_concept_id() == metadata.APPLIED
+    assert receipt.get_property("kind") == metadata.text(kind)
+    root.rollback()
+    assert_absent(root, rolled_back_record)
+
+    record = stage()
+    accepted = pointer(root, record)
+    assert accepted != rolled_back
+    root.commit()
+    assert pointer(root, record) == accepted
+    assert_absent(child, record)
+
+    reopened = catalog.open(name="reference").get_handle("root")
+    reopened_child = next(
+        handle for handle in reopened.iterator() if handle.get_id() == child.get_id()
+    )
+    assert pointer(reopened, record) == accepted
+    assert_absent(reopened_child, record)
+    if kind == "created":
+        assert_absent(reopened, rolled_back_record)
+    assert reopened_child.get_instance(record).get_property("minutes") == number(2)
+    assert not reopened.in_transaction() and not reopened_child.in_transaction()
+    assert len(runner.calls) == (2 if kind == "converted" else 0)
 
 
 def test_create_under_a_pending_derived_class_after_parent_migration():
