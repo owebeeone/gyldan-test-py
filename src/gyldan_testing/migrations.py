@@ -241,57 +241,61 @@ def _runtime_identity(runner, expected_manifest):
     return digest
 
 
-def _pin(handle):
-    """Capture topology and immutable publications under the short owner lock."""
-    owner = handle._storage._session.owner
-    with owner.lock:
-        if handle.in_transaction():
-            raise NotAllowed("transaction_open")
-        if handle._fixed is not None:
-            base = handle._fixed
-        elif handle._storage._session.stale and handle._tx is not None:
-            base = handle._tx.base
-        else:
-            base = _capture(handle._unit)
-        publications = {unit.identity: pub for unit, pub in base}
-        scans = {handle._unit.identity: (base, False)}
-        topology = {}
+def _capture_topology(handle):
+    """Capture topology and immutable committed publications under the owner lock."""
+    if handle._fixed is not None:
+        base = handle._fixed
+    elif handle._storage._session.stale and handle._tx is not None:
+        base = handle._tx.base
+    else:
+        base = _capture(handle._unit)
+    publications = {unit.identity: pub for unit, pub in base}
+    scans = {handle._unit.identity: (base, False)}
+    topology = {}
 
-        def remember(view):
-            unit = view[0][0]
+    def remember(view):
+        unit = view[0][0]
+        if len(unit.parents) > 1:
+            raise NotAcceptable(
+                "migration_conflict", "migration requires a single parent"
+            )
+        topology[unit.identity] = (
+            unit.identity,
+            unit.parents[0].identity if unit.parents else None,
+            "root" if unit.mode is None else unit.mode.value,
+            unit.closed,
+            _version(view),
+        )
+
+    for unit, _ in base:
+        remember(_project(unit, publications))
+    if (
+        handle._fixed is None
+        and not handle._storage._session.stale
+        and not handle._unit.closed
+    ):
+        pending = list(handle._unit.children)
+        while pending:
+            unit = pending.pop()
             if len(unit.parents) > 1:
                 raise NotAcceptable(
                     "migration_conflict", "migration requires a single parent"
                 )
-            topology[unit.identity] = (
-                unit.identity,
-                unit.parents[0].identity if unit.parents else None,
-                "root" if unit.mode is None else unit.mode.value,
-                unit.closed,
-                _version(view),
-            )
+            view = _capture(unit)
+            remember(view)
+            retained_cow = unit.mode.value == "cow"
+            scans[unit.identity] = (view, retained_cow)
+            if unit.mode.value == "overlay":
+                pending.extend(unit.children)
+    return base, scans, tuple(topology[key] for key in sorted(topology))
 
-        for unit, _ in base:
-            remember(_project(unit, publications))
-        if (
-            handle._fixed is None
-            and not handle._storage._session.stale
-            and not handle._unit.closed
-        ):
-            pending = list(handle._unit.children)
-            while pending:
-                unit = pending.pop()
-                if len(unit.parents) > 1:
-                    raise NotAcceptable(
-                        "migration_conflict", "migration requires a single parent"
-                    )
-                view = _capture(unit)
-                remember(view)
-                retained_cow = unit.mode.value == "cow"
-                scans[unit.identity] = (view, retained_cow)
-                if unit.mode.value == "overlay":
-                    pending.extend(unit.children)
-        topology = tuple(topology[key] for key in sorted(topology))
+
+def _pin(handle):
+    owner = handle._storage._session.owner
+    with owner.lock:
+        if handle.in_transaction():
+            raise NotAllowed("transaction_open")
+        base, scans, topology = _capture_topology(handle)
         # Preparation obtains private candidate IDs without reserving or
         # consuming a model identity or creating a transaction attempt.
         count = 1 + sum(1 if retained_cow else 2 for _, retained_cow in scans.values())
@@ -1220,7 +1224,7 @@ def _check_migrations(handle, prepared, report):
         complete,
         eligible,
     )
-    return _Assessment(
+    result = _Assessment(
         prepared.proposal_digest,
         prepared.topology_digest,
         runtime,
@@ -1235,3 +1239,5 @@ def _check_migrations(handle, prepared, report):
         tuple(all_reads),
         scans,
     )
+    handle._migration_assessments[id(result)] = result
+    return result

@@ -33,6 +33,7 @@ from .state import (
     _DELETED,
     _frozen,
     _identity,
+    _migration_authority,
     _raw,
     _Transaction,
     _version,
@@ -374,10 +375,11 @@ def _inherited_observations_match(reads, path, layer, record, cutoffs):
 
 def _already_current(owner, view, tx, record, actual, steps):
     step = steps[-1]
+    authority = _migration_authority(view, tx)
     cutoffs = {}
     for index in range(len(view)):
         layer = view[index:]
-        binding = _resolve_binding(view, step.edge, layer)
+        binding = _resolve_binding(authority, step.edge, layer)
         applied = metadata.receipt(
             layer, record, binding.target.id, tx if not index else None
         )
@@ -402,7 +404,7 @@ def _already_current(owner, view, tx, record, actual, steps):
         if len(layer) == 1:
             break
         for prior in steps:
-            cutoff = _step_cutoff(owner, view, layer, prior)
+            cutoff = _step_cutoff(owner, authority, layer, prior)
             if cutoff is not None:
                 if _had_local_input(cutoff, record, actual, prior):
                     return False
@@ -524,7 +526,8 @@ def stage_created(handle, tx, identity, actual):
         return tx
     if len(enabled) != 1:
         raise NotAcceptable("migration_conflict")
-    current = _resolve_binding(tx.base, metadata.transition(tx.base, enabled[0]))
+    authority = _migration_authority(tx.base, tx)
+    current = _resolve_binding(authority, metadata.transition(authority, enabled[0]))
     result = _Materialized(
         identity,
         actual,
@@ -546,6 +549,7 @@ class ReadCapture:
 
     def __init__(self, handle, view, tx, *, transient=False):
         self.handle, self.view, self.tx = handle, view, tx
+        self.authority = _migration_authority(view, tx)
         self.owner = handle._storage._session.owner
         self.runner = handle._migration_runner
         self.version = _version(view)
@@ -566,7 +570,7 @@ class ReadCapture:
 
     def _path_for(self, actual):
         if actual not in self._paths:
-            path = _path(self.view, actual)
+            path = _path(self.authority, actual)
             if path and any(len(unit.parents) > 1 for unit, _ in self.view):
                 raise NotAcceptable("migration_conflict")
             earlier = set()
@@ -582,9 +586,14 @@ class ReadCapture:
         return self._paths[actual]
 
     def _verify_epoch(self, schema):
-        if not _at_or_before(schema.anchor, self.version):
-            raise NotAcceptable("migration_dependency_missing")
-        physical = metadata.view_at(self.owner, schema.anchor)
+        if self.authority is not self.view and schema.anchor == _version(
+            self.authority
+        ):
+            physical = self.authority
+        else:
+            if not _at_or_before(schema.anchor, self.version):
+                raise NotAcceptable("migration_dependency_missing")
+            physical = metadata.view_at(self.owner, schema.anchor)
         if tuple(_graph(physical)) != schema.graph:
             raise NotAcceptable("migration_conflict")
         return physical

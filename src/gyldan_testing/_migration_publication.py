@@ -1,0 +1,545 @@
+"""Guarded publication through the existing reference-provider writer."""
+
+from contextlib import contextmanager
+from dataclasses import dataclass, replace
+
+from gyldan_core import (
+    ROOT_CONCEPT_ID,
+    ROOT_PROPERTY_CONCEPT_ID,
+    LayerChange,
+    NotAcceptable,
+    NotAllowed,
+    NotThere,
+    SchemaChanged,
+    Version,
+    WriterBusy,
+)
+from gyldan_core import PropertyType as T
+from gyldan_core import PropertyValue as V
+from gyldan_core.migrations import (
+    assessment_digest,
+    encode_graph,
+    encode_version,
+    migration_callback,
+    proposal_digest,
+    read_set_digest,
+)
+from gyldan_core.values import _uuid
+
+from . import _migration_metadata as metadata
+from ._migration_schema import (
+    _apply_detached,
+    _fallback_conflicts,
+    _graph,
+    _validate_changed_definitions,
+)
+from .migrations import (
+    _Assessment,
+    _capture_topology,
+    _manifest_digest,
+    _origin_slot,
+    _Prepared,
+    _runtime_identity,
+)
+from .schema import _is_a, _slot, _validate_assignment, _validate_topology
+from .state import _DELETED, _frozen, _identity, _instances, _slots, _version
+
+
+@dataclass(frozen=True)
+class _Seal:
+    prepared: _Prepared
+    assessment: _Assessment
+    authority: tuple
+    reserved: tuple
+    created: object
+    edits: object
+
+
+def _stale():
+    return NotAllowed("migration_token_stale")
+
+
+def _check_token(handle, tx, expected_attempt, prepared, assessment):
+    owner = handle._storage._session.owner
+    if (
+        _uuid(expected_attempt) != tx.identity
+        or tx.migration is not None
+        or not isinstance(prepared, _Prepared)
+        or handle._migration_prepared.get(id(prepared)) is not prepared
+        or prepared._issuer is not handle._migration_issuer
+        or prepared._runtime_database is not owner.identity
+        or not isinstance(assessment, _Assessment)
+        or handle._migration_assessments.get(id(assessment)) is not assessment
+        or assessment._prepared is not prepared
+        or prepared._runner is not handle._migration_runner
+    ):
+        raise _stale()
+    if not assessment.complete:
+        raise NotAllowed("migration_scan_incomplete")
+    if (
+        not assessment.eligible
+        or assessment.blocking_count
+        or assessment.proposal_digest != prepared.proposal_digest
+        or proposal_digest(prepared.proposal) != prepared.proposal_digest
+        or assessment.topology_digest != prepared.topology_digest
+        or assessment.versions != prepared.versions
+        or read_set_digest(assessment._reads) != assessment.read_set_digest
+        or _assessment_digest(assessment) != assessment._digest
+    ):
+        raise _stale()
+
+
+def _assessment_digest(assessment):
+    return assessment_digest(
+        assessment.proposal_digest,
+        assessment.topology_digest,
+        assessment.runtime_digest,
+        assessment.read_set_digest,
+        assessment._scans,
+        assessment.counts,
+        assessment.blocking_count,
+        assessment.complete,
+        assessment.eligible,
+    )
+
+
+def _expected_manifest(prepared, assessment):
+    script = prepared.proposal.script
+    if script is not None:
+        return script.runtime_manifest
+    if assessment.runtime_digest is None:
+        return None
+    # Even an identity assessment can run an earlier lazy converter.
+    sources = {binding.unit.identity: binding.source for binding in prepared._bindings}
+    checked = {prepared._migration}
+    for row in assessment._reads:
+        if row.step in checked:
+            continue
+        checked.add(row.step)
+        script = metadata.transition(sources[row.handle], row.step).proposal.script
+        if (
+            script is not None
+            and _manifest_digest(script.runtime_manifest) == assessment.runtime_digest
+        ):
+            return script.runtime_manifest
+    raise _stale()
+
+
+def _check_runtime(prepared, assessment):
+    manifest = _expected_manifest(prepared, assessment)
+    if manifest is None:
+        return
+    if prepared._runner is None:
+        raise NotAllowed("migration_runner_unavailable")
+    with migration_callback():
+        digest = _runtime_identity(prepared._runner, manifest)
+    if assessment.runtime_digest is not None and digest != assessment.runtime_digest:
+        raise NotAllowed("migration_runtime_mismatch")
+
+
+def _topology(handle):
+    try:
+        return _capture_topology(handle)[2]
+    except NotAcceptable as error:
+        raise _stale() from error
+
+
+def _unit_ids(topology):
+    return tuple(row[0] for row in topology)
+
+
+@contextmanager
+def _reserve(handle, *, transfer=True):
+    owner = handle._storage._session.owner
+    while True:
+        with owner.lock:
+            selected = _unit_ids(_topology(handle))
+            units = tuple(owner.units[identity] for identity in selected)
+        reserved = []
+        try:
+            for unit in units:
+                if unit is handle._unit:
+                    continue
+                if not unit.writer.acquire(blocking=False):
+                    raise WriterBusy("writer_busy")
+                reserved.append(unit)
+            with owner.lock:
+                topology = _topology(handle)
+            if _unit_ids(topology) != selected:
+                continue
+            yield tuple(reserved), topology
+            if transfer:
+                reserved.clear()  # Ownership moved to the successful caller attempt.
+            return
+        finally:
+            for unit in reversed(reserved):
+                unit.writer.release()
+
+
+def _shadowed(view, origin, publishing):
+    if origin is None:
+        return False
+    for unit, _ in view:
+        if unit is publishing:
+            return False
+        if unit.identity == origin[1]:
+            return True
+    return False
+
+
+def _observed_change(view, row, publishing, tx, keyed):
+    if row.kind in ("existence", "schema"):
+        return row.record in tx.created
+    if row.kind == "slot":
+        slot = _slot(row.record, row.property, row.key)
+        if slot not in tx.edits:
+            return False
+        before, origin = _origin_slot(view, slot)
+        after = None if tx.edits[slot] is _DELETED else tx.edits[slot]
+        return not _shadowed(view, origin, publishing) and (
+            before != after or origin != ["layer", publishing.identity]
+        )
+    if row.kind == "keys":
+        for slot, value in keyed.get((row.record, row.property), ()):
+            before, origin = _origin_slot(view, slot)
+            if not _shadowed(view, origin, publishing) and (
+                (before is None) != (value is _DELETED)
+                or before is not None
+                and origin != ["layer", publishing.identity]
+            ):
+                return True
+        return False
+    raise _stale()
+
+
+def _check_pending(tx, prepared, assessment, publishing):
+    affected = {
+        binding.unit.identity: binding
+        for binding in prepared._bindings
+        if not binding.retained_cow
+    }
+    owner = affected[publishing.identity]
+    new_definitions = (
+        owner.target[0][1].created.keys() - owner.source[0][1].created.keys()
+    )
+    if (
+        new_definitions & tx.created.keys()
+        or any(
+            _is_a(tx.base, actual, prepared.proposal.subject_concept, tx)
+            for actual in tx.created.values()
+        )
+        or any(
+            _is_a(
+                tx.base,
+                attached.materialized.actual,
+                prepared.proposal.subject_concept,
+                tx,
+            )
+            for attached in tx.materialized.values()
+        )
+    ):
+        raise _stale()
+
+    try:
+        pending = _apply_detached(tx.base, publishing, tx.created, tx.edits)[0][1]
+        for binding in affected.values():
+            target = tuple(
+                (unit, pending if unit is publishing else pub)
+                for unit, pub in binding.source
+            )
+            if encode_graph(_graph(target)) != encode_graph(
+                binding.source_schema.graph
+            ):
+                raise _stale()
+    except (NotAcceptable, NotThere) as error:
+        raise _stale() from error
+
+    keyed = {}
+    for slot, value in tx.edits.items():
+        if slot.property_instance_id is not None:
+            keyed.setdefault((slot.record_id, slot.property_name), []).append(
+                (slot, value)
+            )
+    for row in assessment._reads:
+        binding = affected.get(row.handle)
+        if (
+            binding is None
+            or binding.source_schema.anchor != row.version
+            or _observed_change(binding.source, row, publishing, tx, keyed)
+        ):
+            raise _stale()
+
+
+def _target_version(version, publisher):
+    return Version(
+        tuple(
+            LayerChange(
+                layer.handle_uuid,
+                layer.change_number + (layer.handle_uuid == publisher),
+            )
+            for layer in version.layers
+        )
+    )
+
+
+def _batch(handle, prepared, assessment, binding_ids):
+    subject = prepared.proposal.subject_concept
+    publisher = handle._unit.identity
+    migration = prepared._migration
+    own = next(
+        binding for binding in prepared._bindings if binding.unit is handle._unit
+    )
+    old, projected = own.source[0][1], own.target[0][1]
+    created = {
+        identity: actual
+        for identity, actual in projected.created.items()
+        if identity not in old.created
+    }
+    edits = {
+        slot: events[-1][1]
+        for slot, events in projected.slots.items()
+        if old.slots.get(slot) != events
+    }
+
+    def add(identity, actual, fields):
+        if identity in created:
+            raise NotAcceptable("duplicate_id")
+        created[identity] = actual
+        edits.update({_slot(identity, name): value for name, value in fields.items()})
+
+    def snapshot(schema, version):
+        add(
+            schema.id,
+            metadata.SCHEMA,
+            {
+                "format": metadata.text("gyldan.migration_schema.v1"),
+                "concept": metadata.reference(subject),
+                "view": metadata.json_text(encode_version(version)),
+                "graph": metadata.json_text(encode_graph(schema.graph)),
+                "digest": metadata.text(schema.digest.hex()),
+            },
+        )
+
+    scans = dict(assessment._scans)
+    for binding, identity in zip(prepared._bindings, binding_ids, strict=True):
+        source, target = binding.source_schema, binding.target_schema
+        snapshot(source, source.anchor)
+        if not binding.retained_cow:
+            snapshot(target, _target_version(target.anchor, publisher))
+        receiver = binding.unit.identity
+        edits[_slot(migration, "bindings", receiver)] = metadata.reference(identity)
+        add(
+            identity,
+            metadata.BINDING,
+            {
+                "format": metadata.text("gyldan.migration_binding.v1"),
+                "migration": metadata.reference(migration),
+                "handle_uuid": metadata.text(receiver),
+                "source_schema": metadata.reference(source.id),
+                "target_schema": metadata.reference(target.id),
+                "source_version": metadata.json_text(encode_version(source.anchor)),
+                "role": metadata.text(
+                    "publisher"
+                    if receiver == publisher
+                    else "cow_retained"
+                    if binding.retained_cow
+                    else "overlay"
+                ),
+                "closed": V(binding.unit.closed, T.BOOLEAN),
+                "topology_digest": metadata.text(prepared.topology_digest.hex()),
+                "scan_digest": metadata.text(scans[receiver].hex()),
+            },
+        )
+
+    proposal = prepared.proposal
+    fields = {
+        "format": metadata.text("gyldan.migration.v1"),
+        "name": metadata.text(proposal.name),
+        "concept": metadata.reference(subject),
+        "source_schema": metadata.reference(own.source_schema.id),
+        "target_schema": metadata.reference(own.target_schema.id),
+        "kind": metadata.text("identity" if proposal.script is None else "python"),
+        "input_definitions": metadata.json_text(list(proposal.input_definitions)),
+        "output_definitions": metadata.json_text(list(proposal.output_definitions)),
+        "validator_policy": metadata.text(proposal.validator_policy.value),
+        "assessment_digest": metadata.text(assessment._digest.hex()),
+    }
+    if (script := proposal.script) is not None:
+        fields.update(
+            {
+                "python_source": metadata.text(script.source),
+                "python_class": metadata.text(script.class_name),
+                "source_digest": metadata.text(script.source_digest.hex()),
+                "runtime_manifest": metadata.text(script.runtime_manifest),
+            }
+        )
+    add(migration, metadata.MIGRATION, fields)
+    for dependency in proposal.depends_on:
+        edits[_slot(migration, "depends_on", dependency)] = metadata.reference(
+            dependency
+        )
+    edits[_slot(subject, "migration_head")] = metadata.reference(migration)
+    return created, edits
+
+
+def _project(tx, prepared):
+    publishing = tx.base[0][0]
+    projected = _apply_detached(tx.base, publishing, tx.created, tx.edits)
+    publication = projected[0][1]
+    for binding in prepared._bindings:
+        if binding.retained_cow:
+            continue
+        target = tuple(
+            (unit, publication if unit is publishing else state)
+            for unit, state in binding.source
+        )
+        if tuple(
+            _fallback_conflicts(
+                binding.source, target, prepared.proposal.subject_concept
+            )
+        ) or encode_graph(_graph(target)) != encode_graph(binding.target_schema.graph):
+            raise SchemaChanged("schema_changed")
+    return (
+        (publishing, replace(publication, number=publication.number + 1)),
+    ) + projected[1:]
+
+
+def stage(handle, expected_attempt, prepared, assessment):
+    tx = handle._writing()
+    _check_token(handle, tx, expected_attempt, prepared, assessment)
+    _check_runtime(prepared, assessment)
+    if handle._tx is not tx:
+        raise _stale()
+    owner = handle._storage._session.owner
+    with _reserve(handle) as (reserved, topology):
+        if topology != prepared._topology or dict(prepared.versions).get(
+            handle._unit.identity
+        ) != _version(tx.base):
+            raise _stale()
+        _check_pending(tx, prepared, assessment, handle._unit)
+        with owner.lock:
+            binding_ids = tuple(_uuid(owner.ids()) for _ in prepared._bindings)
+        created, edits = _batch(handle, prepared, assessment, binding_ids)
+        if handle._tx is not tx:
+            raise _stale()
+        candidate = handle._stage(created=created, edits=edits)
+        _validate_topology(tx.base, candidate)
+        for slot, value in edits.items():
+            if value is not _DELETED:
+                _validate_assignment(tx.base, slot, value, candidate)
+        authority = _project(replace(candidate, created=created, edits=edits), prepared)
+        seal = _Seal(
+            prepared, assessment, authority, reserved, _frozen(created), _frozen(edits)
+        )
+        staged = replace(candidate, migration=seal)
+        with owner.lock:
+            if handle._tx is not tx:
+                raise _stale()
+            if any(
+                identity in owner.used or identity in owner.reserved
+                for identity in created
+            ):
+                raise NotAcceptable("duplicate_id")
+            owner.reserved.update(created)
+            handle._tx = staged
+
+
+def verify(handle, tx):
+    seal = tx.migration
+    _check_runtime(seal.prepared, seal.assessment)
+    owner = handle._storage._session.owner
+    with owner.lock:
+        if _topology(handle) != seal.prepared._topology:
+            raise _stale()
+    if any(
+        tx.created.get(identity) != actual for identity, actual in seal.created.items()
+    ) or any(tx.edits.get(slot) != value for slot, value in seal.edits.items()):
+        raise SchemaChanged("schema_changed")
+    try:
+        _project(tx, seal.prepared)
+    except (NotAcceptable, NotThere) as error:
+        raise SchemaChanged("schema_changed") from error
+
+
+def _verify_compatible_tails(tx, views):
+    from ._migration_live import _compatible_tail
+
+    publisher = tx.base[0][0]
+    publication = _apply_detached(tx.base, publisher, tx.created, tx.edits)[0][1]
+    for source, retained in views.values():
+        if retained:
+            continue
+        before = _graph(source)
+        guarded = {
+            item.identity for item in before if metadata.heads(source, item.identity)
+        }
+        if not guarded:
+            continue
+        target = tuple(
+            (unit, publication if unit is publisher else pub) for unit, pub in source
+        )
+        if any(
+            tuple(_fallback_conflicts(source, target, actual)) for actual in guarded
+        ):
+            raise NotAcceptable("migration_conflict")
+        target_graph = _graph(target)
+        after = {item.identity: item for item in target_graph}
+        for concept in before:
+            actual = concept.identity
+            if actual not in guarded or concept == after.get(actual):
+                continue
+            selected = after.get(actual)
+            if not _compatible_tail(concept, selected):
+                raise SchemaChanged("schema_changed")
+            _validate_changed_definitions((concept,), (selected,))
+            added = {item.name for item in selected.properties} - {
+                item.name for item in concept.properties
+            }
+            if any(
+                slot.property_name in added
+                and _identity(source, slot.record_id) == actual
+                for slot in _slots(source)
+            ):
+                raise SchemaChanged("schema_changed")
+
+
+@contextmanager
+def guard_direct_schema(handle, tx):
+    if (
+        tx.migration is not None
+        or _identity(tx.base, metadata.MIGRATION) != ROOT_CONCEPT_ID
+        or not any(
+            _identity(tx.base, slot.record_id, tx)
+            in (ROOT_CONCEPT_ID, ROOT_PROPERTY_CONCEPT_ID)
+            for slot in tx.edits
+        )
+    ):
+        yield
+        return
+
+    owner = handle._storage._session.owner
+    with owner.lock:
+        _, views, _ = _capture_topology(handle)
+        guarded = any(
+            metadata.heads(view, record)
+            for view, retained in views.values()
+            if not retained
+            for record in _instances(view)
+            if _identity(view, record) == ROOT_CONCEPT_ID
+        )
+    if not guarded:
+        yield
+        return
+
+    with _reserve(handle, transfer=False):
+        with owner.lock:
+            base, views, _ = _capture_topology(handle)
+        if _version(base) != _version(tx.base):
+            raise SchemaChanged("schema_changed")
+        try:
+            _verify_compatible_tails(tx, views)
+        except (NotAcceptable, NotThere) as error:
+            if error.reason == "migration_conflict":
+                raise
+            raise SchemaChanged("schema_changed") from error
+        yield

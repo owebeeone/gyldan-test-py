@@ -239,7 +239,7 @@ def _publish_fixture(handle, proposal):
     handle.start_transaction()
     handle._storage._session.owner.used.update(created)
     handle._tx = handle._stage(created=created, edits=edits)
-    handle.commit()
+    handle._commit()
     return migration
 
 

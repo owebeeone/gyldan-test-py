@@ -1,0 +1,455 @@
+from dataclasses import replace
+from uuid import uuid4
+
+import pytest
+from gyldan_core import (
+    HandleEnum,
+    NotAcceptable,
+    NotAllowed,
+    NotThere,
+    PropertyDescriptor,
+    SchemaChanged,
+    WriterBusy,
+)
+from gyldan_core import PropertyType as T
+from gyldan_core.migrations import ValidatorRetention
+from gyldan_core.validation import value
+from gyldan_testing import _migration_metadata as metadata
+from test_live_migration import _proposal, _settings, _split, _world, number
+
+from gyldan import ObjectHandle, instance_id
+
+
+def _assess(handle, proposal):
+    prepared = handle.prepare_schema_change(proposal)
+    return prepared, handle.check_migrations(prepared, lambda row: True)
+
+
+def _stage(handle, prepared, assessment):
+    handle.stage_schema_change(handle.transaction_info().attempt, prepared, assessment)
+
+
+def _split_proposal(handle, subject):
+    return _proposal(
+        handle, subject, "split", add=("minutes", "remainder"), drop=("seconds",)
+    )
+
+
+def test_split_publication_uses_caller_attempt_and_reopens_stored_authority():
+    catalog, root, subject, (identity, other), runner = _world()
+    _, settings = _settings(root)
+    objects = ObjectHandle(root)
+    held = objects.get(identity)
+    fixed = root.snapshot(committed=True)
+    overlay = root.create_handle(HandleEnum.OVERLAY)
+    retained = root.create_handle(HandleEnum.COW)
+    cow_version = retained.get_version()
+    initial = root.get_version()
+    runner.converters["Split"] = _split
+    proposal = _split_proposal(root, subject)
+
+    prepared, assessed = _assess(root, proposal)
+    assert assessed.eligible and not root.in_transaction()
+    root.start_transaction()
+    caller = root.transaction_info()
+    _stage(root, prepared, assessed)
+    assert root.transaction_info().attempt == caller.attempt
+    assert root.transaction_info().base == initial == root.get_version()
+    calls = len(runner.calls)
+    assert root.describe_instance(identity).class_schema_view != initial
+    assert (
+        root.describe_instance(settings.get_instance_id()).class_schema_view == initial
+    )
+    unrelated = root.instances_of(settings.get_concept_id())
+    assert unrelated.metadata(next(iter(unrelated))).class_schema_view == initial
+    assert len(runner.calls) == calls and not root._tx.materialized
+    assert held.minutes == 2 and objects.get(identity) is held
+    assert root.snapshot(committed=True).get_instance(identity).get_property(
+        "seconds"
+    ) == number(125)
+    assert root.snapshot().get_instance(identity).get_property("minutes") == number(2)
+    assert overlay.get_instance(identity).get_property("seconds") == number(125)
+    aborted = root.get_instance(subject).get_property("migration_head").value
+    root.rollback()
+    assert held.seconds == 125 and root.get_version() == initial
+    with pytest.raises(NotThere, match="instance"):
+        root.get_instance(aborted)
+
+    prepared, assessed = _assess(root, proposal)
+    root.start_transaction()
+    settings.set_property("notes", metadata.text("caller pending"))
+    _stage(root, prepared, assessed)
+    held.minutes = 40
+    created = objects.create("Run", minutes=10, remainder=11)
+    created_id = instance_id(created)
+    step = root.get_instance(subject).get_property("migration_head").value
+    migration = root.get_instance(step)
+    old = migration.get_property("source_schema").value
+    target = migration.get_property("target_schema").value
+    assert migration.get_property("assessment_digest") == metadata.text(
+        assessed._digest.hex()
+    )
+    assert migration.get_property("python_source") == metadata.text(
+        proposal.script.source
+    )
+    objects.commit()
+
+    reopened = catalog.open(name="reference").get_handle("root")
+    assert reopened.get_instance(subject).get_property(
+        "migration_head"
+    ) == metadata.reference(step)
+    physical, _ = reopened._read()
+    assert metadata.snapshot(physical, old, subject).anchor == initial
+    assert metadata.snapshot(physical, target, subject).anchor == reopened.get_version()
+    assert reopened.get_instance(settings.get_instance_id()).get_property(
+        "notes"
+    ) == metadata.text("caller pending")
+    calls = len(runner.calls)
+    assert reopened.get_instance(identity).get_property("minutes") == number(40)
+    assert reopened.get_instance(created_id).get_property("remainder") == number(11)
+    assert len(runner.calls) == calls and not reopened.in_transaction()
+    with pytest.raises(NotAllowed, match="migration_runner_unavailable"):
+        reopened.get_instance(other)
+    assert fixed.get_instance(identity).get_property("seconds") == number(125)
+    assert retained.get_version() == cow_version
+    assert retained.get_instance(identity).get_property("seconds") == number(125)
+    root_version = reopened.get_version()
+    assert overlay.get_instance(other).get_property("minutes") == number(3)
+    overlay.commit()
+    child = next(
+        handle for handle in reopened.iterator() if handle.get_id() == overlay.get_id()
+    )
+    assert child.get_instance(other).get_property("minutes") == number(3)
+    assert reopened.get_version() == root_version and not child.in_transaction()
+
+
+def test_default_only_publication_and_strict_validator_refusal():
+    _, root, subject, (identity, _), _ = _world()
+    current = root.schema(subject)[subject]
+    failing = tuple(
+        replace(
+            prop,
+            metadata=(
+                (*prop.metadata, ("validator", metadata.text((value >= 130).to_json())))
+            ),
+        )
+        if prop.name == "seconds"
+        else prop
+        for prop in current.properties
+    )
+    proposal = replace(
+        _split_proposal(root, subject),
+        target_graph=(replace(current, properties=failing),),
+        script=None,
+        validator_policy=ValidatorRetention.REQUIRE_REPAIR,
+    )
+    prepared, failed = _assess(root, proposal)
+    assert failed.complete and not failed.eligible and failed.blocking_count == 1
+    root.start_transaction()
+    before = root.transaction_info()
+    with pytest.raises(NotAllowed, match="migration_token_stale"):
+        _stage(root, prepared, failed)
+    assert root.transaction_info() == before
+    root.rollback()
+
+    prop = PropertyDescriptor(
+        str(uuid4()), "group", T.STRING, True, metadata.text("team")
+    )
+    plan = replace(
+        proposal,
+        target_graph=(replace(current, properties=(*current.properties, prop)),),
+    )
+    prepared, allowed = _assess(root, plan)
+    assert allowed.eligible and allowed.runtime_digest is None
+    root.start_transaction()
+    _stage(root, prepared, allowed)
+    objects = ObjectHandle(root)
+    assert objects.get(identity).group == "team"
+    assert root.get_instance(identity).get_property_or("group") is None
+    root.commit()
+    assert objects.get(identity).group == "team" and not root.in_transaction()
+
+
+def test_stage_requires_original_endpoint_attempt_and_issued_complete_token():
+    catalog, root, subject, _, runner = _world()
+    runner.converters["Split"] = _split
+    proposal = _split_proposal(root, subject)
+    prepared, assessed = _assess(root, proposal)
+    incomplete = root.check_migrations(prepared, lambda row: False)
+    fixed = root.snapshot(committed=True)
+    read_only = catalog.open(name="reference", read_only=True).get_handle("root")
+    for view, reason in ((fixed, "fixed"), (read_only, "read_only")):
+        with pytest.raises(NotAllowed, match=reason):
+            view.stage_schema_change(str(uuid4()), prepared, assessed)
+    with pytest.raises(NotAllowed, match="no_transaction"):
+        root.stage_schema_change(str(uuid4()), prepared, assessed)
+    other = catalog.open(name="reference").get_handle("root")
+    other.set_migration_runner(runner)
+    other.start_transaction()
+    with pytest.raises(NotAllowed, match="migration_token_stale"):
+        _stage(other, prepared, assessed)
+    other.rollback()
+    root.start_transaction()
+    before = root.transaction_info()
+    for candidate, token in (
+        (replace(prepared), assessed),
+        (prepared, replace(assessed)),
+    ):
+        with pytest.raises(NotAllowed, match="migration_token_stale"):
+            _stage(root, candidate, token)
+    with pytest.raises(NotAllowed, match="migration_token_stale"):
+        root.stage_schema_change(str(uuid4()), prepared, assessed)
+    with pytest.raises(NotAllowed, match="migration_scan_incomplete"):
+        _stage(root, prepared, incomplete)
+    assert root.transaction_info() == before
+    root.rollback()
+
+
+@pytest.mark.parametrize("delta", ["data", "creation", "schema"])
+def test_stage_refuses_related_old_pending_delta_and_keeps_caller_work(delta):
+    _, root, subject, (record, _), runner = _world()
+    runner.converters["Split"] = _split
+    prepared, assessed = _assess(root, _split_proposal(root, subject))
+    root.start_transaction()
+    if delta == "data":
+        root.get_instance(record).set_property("seconds", number(42))
+    elif delta == "creation":
+        definition = root.get_instance(subject).get_concept_builder("")
+        definition.set_property("seconds", number(30))
+        created = definition.build()
+    else:
+        root.get_instance(subject).define_property("title", T.STRING, True)
+    old = root._tx
+    with pytest.raises(NotAllowed, match="migration_token_stale"):
+        _stage(root, prepared, assessed)
+    assert root._tx is old
+    root.commit()
+    if delta == "data":
+        assert root.get_instance(record).get_property("seconds") == number(42)
+    elif delta == "creation":
+        assert root.get_instance(created).get_property("seconds") == number(30)
+
+
+def test_old_pending_edit_cannot_change_an_inherited_observation_origin():
+    _, root, subject, (record, _), runner = _world()
+    child = root.create_handle(HandleEnum.OVERLAY)
+    runner.converters["Split"] = _split
+    prepared, assessed = _assess(child, _split_proposal(child, subject))
+    assert assessed.eligible
+    child.start_transaction()
+    child.get_instance(record).set_property("seconds", number(125))
+    before = child.transaction_info()
+    with pytest.raises(NotAllowed, match="migration_token_stale"):
+        _stage(child, prepared, assessed)
+    assert child.transaction_info() == before
+    child.rollback()
+
+
+def test_identity_publication_checks_prior_assessed_python_and_old_materialization():
+    _, root, subject, (record, _), runner = _world()
+    runner.converters["Split"] = _split
+    prepared, assessed = _assess(root, _split_proposal(root, subject))
+    root.start_transaction()
+    _stage(root, prepared, assessed)
+    root.commit()
+
+    current = root.schema(subject)[subject]
+    team = PropertyDescriptor(
+        str(uuid4()), "team", T.STRING, False, metadata.text("unset")
+    )
+    plan = replace(
+        prepared.proposal,
+        name="add_team",
+        script=None,
+        target_graph=(replace(current, properties=(*current.properties, team)),),
+    )
+    prepared, assessed = _assess(root, plan)
+    assert assessed.eligible and assessed.runtime_digest is not None
+    root.start_transaction()
+    assert root.get_instance(record).get_property("minutes") == number(2)
+    before = root.transaction_info()
+    with pytest.raises(NotAllowed, match="migration_token_stale"):
+        _stage(root, prepared, assessed)
+    assert root.transaction_info() == before
+    root.rollback()
+
+    root.start_transaction()
+    before = root.transaction_info()
+    manifest = runner.runtime_manifest
+    runner.runtime_manifest = lambda: "{}"
+    with pytest.raises(NotAllowed, match="migration_runtime_mismatch"):
+        _stage(root, prepared, assessed)
+    assert root.transaction_info() == before
+    runner.runtime_manifest = manifest
+    _stage(root, prepared, assessed)
+    assert root.get_instance(record).get_property("team") == metadata.text("unset")
+    root.commit()
+    assert root.get_instance(record).get_property("minutes") == number(2)
+
+
+@pytest.mark.parametrize(
+    "delta", ["unrelated_write", "close", "new_child", "retained_write"]
+)
+def test_current_committed_topology_and_versions_invalidate_assessment(delta):
+    _, root, subject, _, runner = _world()
+    child = root.create_handle(
+        HandleEnum.COW if delta == "retained_write" else HandleEnum.OVERLAY
+    )
+    runner.converters["Split"] = _split
+    prepared, assessed = _assess(root, _split_proposal(root, subject))
+    if delta == "close":
+        child.close()
+    elif delta == "new_child":
+        child.create_handle(HandleEnum.OVERLAY)
+    else:
+        child.start_transaction()
+        child.set_store_property("status", metadata.text("newer"))
+        child.commit()
+    root.start_transaction()
+    before = root._tx
+    with pytest.raises(NotAllowed, match="migration_token_stale"):
+        _stage(root, prepared, assessed)
+    assert root._tx is before
+    root.rollback()
+
+
+def test_contended_reservations_release_extras_and_stage_holds_every_writer():
+    _, root, subject, _, runner = _world()
+    first, last = sorted(
+        (root.create_handle(HandleEnum.OVERLAY) for _ in range(2)),
+        key=lambda child: child.get_id(),
+    )
+    runner.converters["Split"] = _split
+    prepared, assessed = _assess(root, _split_proposal(root, subject))
+    last.start_transaction()
+    root.start_transaction()
+    original = root.transaction_info()
+    with pytest.raises(WriterBusy, match="writer_busy"):
+        _stage(root, prepared, assessed)
+    assert root.transaction_info() == original
+    first.start_transaction()
+    first.rollback()
+    last.rollback()
+    _stage(root, prepared, assessed)
+    for child in (first, last):
+        with pytest.raises(WriterBusy, match="writer_busy"):
+            child.start_transaction()
+        with pytest.raises(WriterBusy, match="writer_busy"):
+            child.create_handle(HandleEnum.OVERLAY)
+        with pytest.raises(WriterBusy, match="writer_busy"):
+            child.close()
+    root.rollback()
+    for child in (first, last):
+        child.start_transaction()
+        child.rollback()
+
+
+@pytest.mark.parametrize("change", ["schema", "runtime"])
+def test_final_seal_refuses_changed_authority_and_releases_reservations(change):
+    _, root, subject, _, runner = _world()
+    child = root.create_handle(HandleEnum.OVERLAY)
+    runner.converters["Split"] = _split
+    prepared, assessed = _assess(root, _split_proposal(root, subject))
+    root.start_transaction()
+    if change == "runtime":
+        manifest = runner.runtime_manifest
+        original = root.transaction_info()
+        runner.runtime_manifest = lambda: "{}"
+        with pytest.raises(NotAllowed, match="migration_runtime_mismatch"):
+            _stage(root, prepared, assessed)
+        assert root.transaction_info() == original
+        runner.runtime_manifest = manifest
+    _stage(root, prepared, assessed)
+    before = root.get_version()
+    if change == "schema":
+        root.get_instance(subject).define_property("minutes", T.NUMBER, False)
+        with pytest.raises(SchemaChanged, match="schema_changed"):
+            root.commit()
+    else:
+        runner.runtime_manifest = lambda: "{}"
+        with pytest.raises(NotAllowed, match="migration_runtime_mismatch"):
+            root.commit()
+    assert not root.in_transaction() and root.get_version() == before
+    child.start_transaction()
+    child.rollback()
+
+
+def test_failed_commit_stales_endpoint_and_leaves_reopened_units_unreserved(
+    monkeypatch,
+):
+    catalog, root, subject, (record, _), runner = _world()
+    child = root.create_handle(HandleEnum.OVERLAY)
+    runner.converters["Split"] = _split
+    prepared, assessed = _assess(root, _split_proposal(root, subject))
+    root.start_transaction()
+    _stage(root, prepared, assessed)
+    step = root.get_instance(subject).get_property("migration_head").value
+    attempt = root.transaction_info().attempt
+
+    def fail(_):
+        raise OSError("injected publication failure")
+
+    with monkeypatch.context() as guard:
+        guard.setattr(root, "_prepare_publication", fail)
+        with pytest.raises(OSError, match="injected publication failure"):
+            root.commit()
+    with pytest.raises(NotAllowed, match="stale_after_io_failure"):
+        root.stage_schema_change(attempt, prepared, assessed)
+    reopened = catalog.open(name="reference").get_handle("root")
+    assert reopened.get_instance(record).get_property("seconds") == number(125)
+    with pytest.raises(NotThere, match="instance"):
+        reopened.get_instance(step)
+    reopened.start_transaction()
+    reopened.rollback()
+    fresh_child = next(
+        handle for handle in reopened.iterator() if handle.get_id() == child.get_id()
+    )
+    fresh_child.start_transaction()
+    fresh_child.rollback()
+
+
+def test_direct_schema_tail_keeps_the_head_and_rejects_reinterpretation():
+    _, root, subject, (record, _), runner = _world()
+    runner.converters["Split"] = _split
+    prepared, assessed = _assess(root, _split_proposal(root, subject))
+    root.start_transaction()
+    _stage(root, prepared, assessed)
+    root.commit()
+    step = root.get_instance(subject).get_property("migration_head")
+    instance = root.get_instance(subject)
+    root.start_transaction()
+    instance.define_property("team", T.STRING, False, metadata.text("unassigned"))
+    root.commit()
+    assert root.get_instance(subject).get_property("migration_head") == step
+    assert root.get_instance(record).get_property("team") == metadata.text("unassigned")
+    root.commit()
+    # Seconds still exists as uninterpreted raw storage under the split head.
+    root.start_transaction()
+    instance.define_property("seconds", T.NUMBER, False)
+    with pytest.raises(SchemaChanged, match="schema_changed"):
+        root.commit()
+    assert root.get_instance(subject).get_property("migration_head") == step
+    root.start_transaction()
+    instance.define_property("title", T.STRING, True)
+    with pytest.raises(SchemaChanged, match="schema_changed"):
+        root.commit()
+
+
+def test_direct_tail_checks_structural_fallback_through_unchanged_overlay_graph():
+    _, root, subject, _, runner = _world()
+    child = root.create_handle(HandleEnum.OVERLAY)
+    child.start_transaction()
+    child.get_instance(subject).define_property("label", T.STRING, False)
+    child.commit()
+    runner.converters["Split"] = _split
+    prepared, assessed = _assess(root, _split_proposal(root, subject))
+    assert assessed.eligible
+    root.start_transaction()
+    _stage(root, prepared, assessed)
+    root.commit()
+    child_version = child.get_version()
+    root.start_transaction()
+    root.get_instance(subject).define_property("label", T.NUMBER, False)
+    with pytest.raises(NotAcceptable, match="migration_conflict"):
+        root.commit()
+    assert child.get_version() == child_version

@@ -14,8 +14,8 @@ from gyldan_core import (
 
 from ._migration_metadata import heads
 from .queries import _descriptors
-from .schema import _definitions, _entries, _slot
-from .state import _ABSENT, _identity, _raw, _version
+from .schema import _definitions, _entries, _is_a, _slot
+from .state import _ABSENT, _identity, _migration_authority, _raw, _version
 
 
 def _token(view, tx):
@@ -26,17 +26,29 @@ def _token(view, tx):
     )
 
 
+def _schema_view(view, tx, actual):
+    authority = _migration_authority(view, tx)
+    if (
+        authority is not view
+        and _identity(view, actual) is not _ABSENT
+        and _is_a(view, actual, tx.migration.prepared.proposal.subject_concept)
+    ):
+        return authority
+    return view
+
+
 def _describe(view, tx, identity, graph=None):
     actual = _identity(view, identity, tx)
     if actual is _ABSENT:
         raise NotThere("instance")
+    schema_view = _schema_view(view, tx, actual)
     if graph is None:
-        graph = _descriptors(view, (actual,))
+        graph = _descriptors(schema_view, (actual,))
     return QueryMetadata(
         identity,
         actual,
         _token(view, tx),
-        _version(view),
+        _version(schema_view),
         graph,
         actual in graph,
         bool(heads(view, actual, tx)),
@@ -116,8 +128,14 @@ def _reading(handle, identity, name, key, *, cached, entries, committed):
             raise NotThere("reference")
         roots.append(target)
         reference = scalar.value
-    graph = _descriptors(view, roots)
+    schema_view = _schema_view(view, tx, actual)
+    graph = _descriptors(schema_view, roots)
     metadata = _describe(view, tx, identity, graph)
+
+    def describe_reference(record):
+        ref_schema = _schema_view(view, tx, _identity(view, record, tx))
+        return _describe(view, tx, record, graph if ref_schema is schema_view else None)
+
     return PropertyReading(
         scope,
         identity,
@@ -127,9 +145,7 @@ def _reading(handle, identity, name, key, *, cached, entries, committed):
         definition,
         token,
         metadata,
-        None if reference is None else _describe(view, tx, reference, graph),
+        None if reference is None else describe_reference(reference),
         pairs,
-        MappingProxyType(
-            {k: _describe(view, tx, v, graph) for k, v in references.items()}
-        ),
+        MappingProxyType({k: describe_reference(v) for k, v in references.items()}),
     )

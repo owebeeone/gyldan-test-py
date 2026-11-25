@@ -641,7 +641,7 @@ def receipt(view, identity, target_schema, tx=None):
         raise _invalid()
     if kind == "converted":
         source = _field(view, pointer.value, "source_schema", T.CONCEPT_INSTANCE, tx)
-        _require_record(view, source, SCHEMA)
+        _require_record(view, source, SCHEMA, tx)
         version = _version_value(
             parse_canonical_json(
                 _field(view, pointer.value, "source_version", T.STRING, tx)

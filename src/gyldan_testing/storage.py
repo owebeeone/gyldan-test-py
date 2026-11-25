@@ -193,6 +193,7 @@ class _Handle(Handle):
         self._migration_runner = migration_runner
         self._migration_issuer = object()
         self._migration_prepared = WeakValueDictionary()
+        self._migration_assessments = WeakValueDictionary()
         self._transient_capture = None
         self._graph_capture = None
 
@@ -353,6 +354,11 @@ class _Handle(Handle):
 
         return _check_migrations(self, prepared, report)
 
+    def stage_schema_change(self, expected_attempt, prepared, assessment):
+        from ._migration_publication import stage
+
+        return stage(self, expected_attempt, prepared, assessment)
+
     def is_fixed(self):
         self._check()
         return self._fixed is not None
@@ -385,9 +391,11 @@ class _Handle(Handle):
 
     def schema(self, concept_id):
         from .queries import _descriptors
+        from .reading import _schema_view
         from .schema import _require_concept
 
-        view, _ = self._read()
+        view, tx = self._read()
+        view = _schema_view(view, tx, concept_id)
         _require_concept(view, concept_id)
         return _descriptors(view, (concept_id,))
 
@@ -550,16 +558,30 @@ class _Handle(Handle):
         with owner.lock:
             attempts = dict(owner.attempts)
             attempts[(self._unit.identity, tx.identity)] = outcome
+            if tx.migration is not None:
+                owner.reserved.difference_update(tx.migration.created)
+                if envelope is not None:
+                    owner.used.update(tx.migration.created)
             if envelope is not None:
                 self._unit.envelope = envelope
             owner.attempts = attempts
             self._tx = None
+        self._release_migration_reservations(tx)
         self._unit.writer.release()
 
+    @staticmethod
+    def _release_migration_reservations(tx):
+        if tx.migration is not None:
+            for unit in reversed(tx.migration.reserved):
+                unit.writer.release()
+
     def commit(self):
+        from ._migration_publication import guard_direct_schema
+
         tx = self._writing()
         try:
-            return self._commit()
+            with guard_direct_schema(self, tx):
+                return self._commit()
         except OSError:
             # The memory backend has no natural I/O. A private fault fixture can
             # nevertheless exercise the shared failed-session contract here.
@@ -569,6 +591,9 @@ class _Handle(Handle):
                     if handle._tx is None and handle._fixed is None:
                         handle._fixed = _capture(handle._unit)
                 session.stale = True
+                if tx.migration is not None:
+                    session.owner.reserved.difference_update(tx.migration.created)
+            self._release_migration_reservations(tx)
             self._unit.writer.release()
             raise
         except BaseException:
@@ -578,8 +603,14 @@ class _Handle(Handle):
 
     def _commit(self):
         from ._migration_live import refresh_receipts
+        from ._migration_publication import verify
 
-        tx = refresh_receipts(self._writing())
+        active = self._writing()
+        tx = refresh_receipts(active)
+        if tx.migration is not None:
+            verify(self, tx)
+            if self._tx is not active:
+                raise NotAllowed("migration_token_stale")
         pub = tx.base[0][1]
 
         def changes_value(slot, value):

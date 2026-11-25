@@ -57,6 +57,11 @@ class _Transaction:
     origin: TransactionOrigin = TransactionOrigin.EXPLICIT_USER
     materialized: object = field(default_factory=dict)
     owned_writes: frozenset = frozenset()
+    migration: object = None
+
+
+def _migration_authority(view, tx):
+    return view if tx is None or tx.migration is None else tx.migration.authority
 
 
 class _Owner:
