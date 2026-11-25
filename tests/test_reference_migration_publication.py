@@ -631,12 +631,12 @@ def test_ordinary_compatible_tail_does_not_reserve_retained_cow():
     cow.rollback()
 
 
-def _publish_note(root, subject):
+def _publish_note(root, subject, field="note"):
     current = root.schema(subject)[subject]
-    note = PropertyDescriptor(str(uuid4()), "note", T.STRING, False, None)
+    note = PropertyDescriptor(str(uuid4()), field, T.STRING, False, None)
     proposal = replace(
         _split_proposal(root, subject),
-        name="note",
+        name=field,
         script=None,
         target_graph=(replace(current, properties=(*current.properties, note)),),
     )
@@ -807,3 +807,179 @@ def test_empty_concept_can_join_migration_and_create_first_target_record(
             )
         assert not view.in_transaction()
     assert not runner.calls
+
+
+@pytest.mark.parametrize("new_concept", [False, True])
+@pytest.mark.parametrize("create_first", [False, True])
+def test_competing_ordinary_heads_refuse_publication(new_concept, create_first):
+    catalog, root, first, _, _ = _world()
+    root.start_transaction()
+    second = root.get_concept("concept").get_concept_builder("OtherSource").build()
+    if not new_concept:
+        actual = _ordinary_task(root)
+    root.commit()
+    first_step = _publish_note(root, first)
+    second_step = _publish_note(root, second, "detail")
+    previous = root.get_version()
+    fixed = root.snapshot(committed=True)
+
+    root.start_transaction()
+    if new_concept:
+        actual = _ordinary_task(root)
+    pending = _captioned_record(root, actual) if create_first else None
+    for parent in (first, second):
+        root.get_instance(actual).set_keyed_property(
+            "extends", parent, metadata.reference(parent)
+        )
+    if not create_first:
+        with pytest.raises(NotAcceptable, match="migration_conflict"):
+            _captioned_record(root, actual)
+        assert root.in_transaction()
+    with pytest.raises(NotAcceptable, match="migration_conflict"):
+        root.commit()
+
+    reopened = catalog.open(name="reference").get_handle("root")
+    for view in (root, fixed, reopened):
+        assert view.get_version() == previous and not view.in_transaction()
+        assert (
+            view.get_instance(first).get_property("migration_head").value == first_step
+        )
+        assert (
+            view.get_instance(second).get_property("migration_head").value
+            == second_step
+        )
+        if new_concept:
+            with pytest.raises(NotThere, match="instance"):
+                view.get_instance(actual)
+        else:
+            assert view.get_instance(actual).get_property_keys("extends") == ()
+            assert list(view.instances_of(actual)) == []
+        if pending is not None:
+            with pytest.raises(NotThere, match="instance"):
+                view.get_instance(pending)
+
+
+@pytest.mark.parametrize("mode", [HandleEnum.OVERLAY, HandleEnum.COW])
+def test_new_parent_concept_checks_competing_heads_in_live_receivers(mode):
+    catalog, root, first, _, _ = _world()
+    root.start_transaction()
+    second = root.get_concept("concept").get_concept_builder("OtherSource").build()
+    root.commit()
+    child = root.create_handle(mode)
+    first_step = _publish_note(child, first)
+    second_step = _publish_note(child, second, "detail")
+    root_before = root.get_version()
+    child_before = child.get_version()
+    fixed = child.snapshot(committed=True)
+
+    root.start_transaction()
+    actual = _ordinary_task(root)
+    record = _captioned_record(root, actual)
+    for subject in (first, second):
+        root.get_instance(actual).set_keyed_property(
+            "extends", subject, metadata.reference(subject)
+        )
+    if mode == HandleEnum.OVERLAY:
+        with pytest.raises(NotAcceptable, match="migration_conflict"):
+            root.commit()
+        assert root.get_version() == root_before
+    else:
+        root.commit()
+        assert root.get_version() != root_before
+
+    reopened = catalog.open(name="reference").get_handle("root")
+    recovered = next(
+        handle for handle in reopened.iterator() if handle.get_id() == child.get_id()
+    )
+    assert root.get_version() == reopened.get_version() and not root.in_transaction()
+    for view in (child, fixed, recovered):
+        assert view.get_version() == child_before
+        for subject, step in ((first, first_step), (second, second_step)):
+            assert view.get_instance(subject).get_property(
+                "migration_head"
+            ) == metadata.reference(step)
+        for identity in (actual, record):
+            with pytest.raises(NotThere, match="instance"):
+                view.get_instance(identity)
+    if mode == HandleEnum.OVERLAY:
+        for identity in (actual, record):
+            with pytest.raises(NotThere, match="instance"):
+                reopened.get_instance(identity)
+    else:
+        assert all(reopened.concept_is_a(actual, item) for item in (first, second))
+        assert reopened.get_instance(record).get_property("caption") == metadata.text(
+            "kept"
+        )
+
+
+@pytest.mark.parametrize(
+    "earlier", ["empty", "populated", "pending", "pending_net_zero"]
+)
+def test_detaching_respects_records_and_pending_created_receipts(earlier):
+    catalog, root, subject, _, _ = _world()
+    root.start_transaction()
+    actual = _ordinary_task(root)
+    root.commit()
+    migration = _publish_note(root, subject)
+    target = root.get_instance(migration).get_property("target_schema").value
+
+    if earlier != "pending_net_zero":
+        root.start_transaction()
+        root.get_instance(actual).set_keyed_property(
+            "extends", subject, metadata.reference(subject)
+        )
+        root.commit()
+    if earlier == "populated":
+        root.start_transaction()
+        record = _captioned_record(root, actual)
+        root.commit()
+
+    before = root.get_version()
+    fixed = root.snapshot(committed=True)
+    root.start_transaction()
+    if earlier == "pending_net_zero":
+        root.get_instance(actual).set_keyed_property(
+            "extends", subject, metadata.reference(subject)
+        )
+    if earlier in ("pending", "pending_net_zero"):
+        record = _captioned_record(root, actual)
+    if earlier != "empty":
+        selector = f"{record}/{target}"
+        existing_receipt = root.get_keyed_property("migration_applied", selector)
+
+    root.get_instance(actual).remove_keyed_property("extends", subject)
+    if earlier == "empty":
+        record = _captioned_record(root, actual)
+        selector = f"{record}/{target}"
+        root.commit()
+        assert root.get_version() != before
+    else:
+        with pytest.raises(SchemaChanged, match="schema_changed"):
+            root.commit()
+        assert root.get_version() == before
+    assert fixed.concept_is_a(actual, subject) == (earlier != "pending_net_zero")
+    assert not root.in_transaction()
+
+    reopened = catalog.open(name="reference").get_handle("root")
+    assert reopened.get_version() == root.get_version()
+    assert reopened.concept_is_a(actual, subject) == (
+        earlier in ("populated", "pending")
+    )
+    if earlier in ("pending", "pending_net_zero"):
+        with pytest.raises(NotThere, match="instance"):
+            reopened.get_instance(record)
+        with pytest.raises(NotThere, match="instance"):
+            reopened.get_instance(existing_receipt.value)
+    else:
+        assert reopened.get_instance(record).get_property("caption") == metadata.text(
+            "kept"
+        )
+    if earlier == "populated":
+        assert (
+            reopened.get_keyed_property("migration_applied", selector)
+            == existing_receipt
+        )
+    else:
+        with pytest.raises(NotThere, match="store_property"):
+            reopened.get_keyed_property("migration_applied", selector)
+    assert not reopened.in_transaction()

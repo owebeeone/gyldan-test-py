@@ -464,11 +464,15 @@ def _protected_changes(tx, views):
         target = tuple(
             (unit, publication if unit is publisher else pub) for unit, pub in source
         )
-        for actual in _instances(source):
+        for actual in _instances(target):
+            if _identity(target, actual) != ROOT_CONCEPT_ID:
+                continue
+            after_heads = frozenset(metadata.heads(target, actual))
             if _identity(source, actual) != ROOT_CONCEPT_ID:
+                if len(after_heads) > 1:
+                    yield source, target, actual, True
                 continue
             before_heads = frozenset(metadata.heads(source, actual))
-            after_heads = frozenset(metadata.heads(target, actual))
             if not before_heads and not after_heads:
                 continue
             if before_heads != after_heads:
@@ -484,6 +488,8 @@ def _verify_compatible_tails(tx, views):
     from ._migration_live import _compatible_tail
 
     for source, target, actual, changed_participation in _protected_changes(tx, views):
+        if len(metadata.heads(target, actual)) > 1:
+            raise NotAcceptable("migration_conflict")
         if changed_participation and any(
             _identity(source, record) == actual for record in _instances(source)
         ):
@@ -507,12 +513,36 @@ def _verify_compatible_tails(tx, views):
             raise SchemaChanged("schema_changed")
 
 
+def _keeps_created_receipts(tx):
+    from ._migration_live import _resolve_binding
+
+    created = [
+        attached.materialized
+        for attached in tx.materialized.values()
+        if attached.materialized.mode == "created"
+    ]
+    if not created:
+        return True
+    target = _apply_detached(tx.base, tx.base[0][0], tx.created, tx.edits)
+    for receipt in created:
+        heads = metadata.heads(target, receipt.actual)
+        if len(heads) != 1:
+            return False
+        step = metadata.transition(target, heads[0])
+        if _resolve_binding(target, step).target.id != receipt.target.id:
+            return False
+    return True
+
+
 @contextmanager
 def guard_direct_schema(handle, tx):
-    if tx.migration is not None or not any(
-        _identity(tx.base, slot.record_id)
-        in (ROOT_CONCEPT_ID, ROOT_PROPERTY_CONCEPT_ID)
-        for slot in tx.edits
+    if tx.migration is not None or (
+        ROOT_CONCEPT_ID not in tx.created.values()
+        and not any(
+            _identity(tx.base, slot.record_id)
+            in (ROOT_CONCEPT_ID, ROOT_PROPERTY_CONCEPT_ID)
+            for slot in tx.edits
+        )
     ):
         yield
         return
@@ -521,7 +551,9 @@ def guard_direct_schema(handle, tx):
     with owner.lock:
         _, views = _capture_views(handle, include_retained=False)
     try:
-        guarded = next(_protected_changes(tx, views), None) is not None
+        guarded = next(
+            _protected_changes(tx, views), None
+        ) is not None or not _keeps_created_receipts(tx)
     except (NotAcceptable, NotThere):
         guarded = True
     if not guarded:
@@ -535,6 +567,8 @@ def guard_direct_schema(handle, tx):
             raise SchemaChanged("schema_changed")
         try:
             _verify_compatible_tails(tx, views)
+            if not _keeps_created_receipts(tx):
+                raise SchemaChanged("schema_changed")
         except (NotAcceptable, NotThere) as error:
             if error.reason == "migration_conflict":
                 raise
