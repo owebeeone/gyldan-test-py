@@ -5,6 +5,7 @@ from uuid import uuid4
 import pytest
 from gyldan_core import (
     HandleEnum,
+    LayerChange,
     NotAcceptable,
     NotAllowed,
     NotThere,
@@ -12,6 +13,7 @@ from gyldan_core import (
     PropertyType,
     PropertyValue,
     QueryKey,
+    Version,
 )
 from gyldan_core.migrations import (
     MigrationMode,
@@ -20,9 +22,10 @@ from gyldan_core.migrations import (
     PythonMigrationScript,
     ValidatorRetention,
     canonical_json,
+    encode_read,
 )
 from gyldan_core.validation import value
-from gyldan_testing import MemoryCatalog
+from gyldan_testing import MemoryCatalog, MemoryStorage
 
 _MANIFEST = canonical_json(
     {
@@ -38,11 +41,12 @@ _SOURCE = "class Converter:\n    def migrator(self, old, new):\n        pass\n"
 
 
 class _Runner:
-    def __init__(self, convert):
+    def __init__(self, convert, manifest=_MANIFEST):
         self.convert = convert
+        self.manifest = manifest
 
     def runtime_manifest(self):
-        return _MANIFEST
+        return self.manifest
 
     def invoke(self, invocation, old, new):
         return self.convert(invocation, old, new)
@@ -119,6 +123,150 @@ def _check(handle, prepared):
     rows = []
     summary = handle.check_migrations(prepared, lambda row: rows.append(row) or True)
     return summary, rows
+
+
+def _fixture_uuid(number, *, counted=False):
+    if counted:
+        return f"00000000-0000-4000-8000-{number:012x}"
+    return f"00000000-0000-4000-8000-{number:012}"
+
+
+def test_admitted_assessment_evidence_matches_native_fixture():
+    uid = _fixture_uuid
+    ids = iter(uid(number, counted=True) for number in range(1, 30) if number != 8)
+    storage = MemoryStorage(ids=lambda: next(ids), database_id=uid(500))
+    root = storage.get_handle("main")
+    # Match the native fixture's bootstrap coordinate without adding model data.
+    root.start_transaction()
+    root.set_store_property("fixture_seed", _number(1))
+    root.commit()
+    root.start_transaction()
+    subject = root.get_concept("concept").get_concept_builder("Sample").build()
+    schema = root.get_instance(subject)
+    value_id = schema.define_property("value", PropertyType.NUMBER, False)
+    parts_id = schema.define_property("parts", PropertyType.STRING, False)
+    root.get_instance(parts_id).set_property("shape", _text("map"))
+    record = schema.create_instance()
+    item = root.get_instance(record)
+    item.set_property("value", _number(7))
+    item.set_keyed_property("parts", False, _text("false"))
+    item.set_keyed_property("parts", "a", _text("entry"))
+    root.commit()
+    cow = root.create_handle(HandleEnum.COW)
+    assert (subject, value_id, parts_id, record) == tuple(map(uid, (3, 4, 5, 6)))
+    assert root.get_version() == Version((LayerChange(uid(500), 2),))
+    assert cow.get_version() == Version(
+        (LayerChange(uid(7), 0), LayerChange(uid(500), 2))
+    )
+    group = PropertyDescriptor(
+        uid(100), "group_name", PropertyType.STRING, True, _text("A")
+    )
+    proposal = replace(_proposal(root, subject, add=(group,)), name="assessed_change")
+    prepared = root.prepare_schema_change(proposal)
+    defaulted, rows = _check(root, prepared)
+    assert defaulted.eligible and [row.outcome for row in rows] == [
+        MigrationOutcome.PASSES_UNCHANGED
+    ]
+
+    runtime = canonical_json(
+        {
+            "runner": "gyldan.python_migration.v1",
+            "implementation": "cpython",
+            "python_version": "3.13.5",
+            "cache_tag": "native-fixture",
+            "environment_digest": "a" * 64,
+            "modules": [],
+        }
+    ).decode("utf-8")
+
+    def rebind(invocation, old, new):
+        assert old.keys("parts") == (QueryKey(False), QueryKey("a"))
+        assert new.keys("parts") == ()
+        new.set("parts", _number(9), "new")
+        assert new.get("parts", "new") == _number(9)
+
+    root.set_migration_runner(_Runner(rebind, runtime))
+    source = "class Rebind:\n    pass\n"
+    original = next(
+        prop
+        for prop in root.schema(subject)[subject].properties
+        if prop.name == "value"
+    )
+    tightened = replace(
+        original, metadata=(("validator", _text((value > 7).to_json())),)
+    )
+    parts = PropertyDescriptor(
+        uid(101), "parts", PropertyType.NUMBER, False, None, (("shape", _text("map")),)
+    )
+    proposal = replace(
+        _proposal(
+            root,
+            subject,
+            remove=("parts",),
+            add=(group, parts),
+            update={"value": tightened},
+        ),
+        name="assessed_change",
+        script=PythonMigrationScript(
+            source, "Rebind", runtime, sha256(source.encode()).digest()
+        ),
+    )
+    converted, rows = _check(root, root.prepare_schema_change(proposal))
+    assert converted.eligible and [
+        (row.reason, row.blocks_publication) for row in rows
+    ] == [
+        ("validator_failed", False),
+    ]
+    # The corresponding Engine test asserts the same canonical read-set,
+    # per-binding scan and assessment digests from its own admitted trials.
+    retained_scan = "cc54a2d9ca725e8d462b770b0b42b58b2f6face73b259c6d10bbd10406bb9352"
+    for assessment, step, target_keys, read_hash, scan_hash, assessment_hash in (
+        (
+            defaulted,
+            uid(9),
+            (QueryKey(False), QueryKey("a")),
+            "b7ac3a5d696fdc9075b5e9168630d8959881c89646dc4cb9fe8f7cabe7b7392d",
+            "adf14a3c3ec2707c6c18b732f87809d0e266b1e51850f3b6794b0b04e36742c1",
+            "310f60907993eb01e5cd3203f86cef734e79fdc84467d566ba0ca7156f465488",
+        ),
+        (
+            converted,
+            uid(13, counted=True),
+            (QueryKey("new"),),
+            "5bb9b58bfbd9a6c24d7c632a35e0edd075f6c9471b388497ab5f24f4eb99afe9",
+            "5426a417617f864733f7daa0e613c97efd89015ce1432db8d64e8d45ff60619d",
+            "283fd69d73d7d8343ea13ba50e35d2416d72bd34ba6062007d1443daaaa19dc0",
+        ),
+    ):
+        assert assessment.read_set_digest.hex() == read_hash
+        assert [(handle, digest.hex()) for handle, digest in assessment._scans] == [
+            (uid(7), retained_scan),
+            (uid(500), scan_hash),
+        ]
+        assert assessment._digest.hex() == assessment_hash
+        assert {row.handle for row in assessment._reads} == {uid(500)}
+        assert {row.step for row in assessment._reads} == {step}
+        observed = {
+            (row.side, row.kind, row.property, row.key) for row in assessment._reads
+        }
+        expected = {
+            (side, kind, "", QueryKey(None))
+            for side in ("source", "target")
+            for kind in ("existence", "schema")
+        }
+        expected.update(
+            (side, kind, name, QueryKey(None))
+            for side in ("source", "target")
+            for kind in ("keys", "slot")
+            for name in ("group_name", "parts", "value")
+        )
+        expected.update(
+            ("source", "slot", "parts", key) for key in (QueryKey(False), QueryKey("a"))
+        )
+        expected.update(("target", "slot", "parts", key) for key in target_keys)
+        assert observed == expected
+        canonical_rows = {canonical_json(encode_read(row)) for row in assessment._reads}
+        assert len(canonical_rows) == 20
 
 
 def test_split_scans_pinned_overlay_and_child_subclass_without_an_attempt():
@@ -238,6 +386,66 @@ def test_default_only_preflight_runs_on_read_only_endpoint_behind_a_writer():
     root.rollback()
 
 
+def test_active_publishing_overlay_refuses_prepare_and_check_after_parent_advance():
+    _, _, root, concept, record = _setup()
+    overlay = root.create_handle(HandleEnum.OVERLAY)
+    observed = []
+    overlay.set_migration_runner(
+        _Runner(
+            lambda invocation, old, new: observed.append(old.get("duration_seconds"))
+        )
+    )
+    proposal = _proposal(overlay, concept, convert=True)
+    prepared = overlay.prepare_schema_change(proposal)
+    before = overlay.get_version()
+    overlay.start_transaction()
+    root.start_transaction()
+    root.get_instance(record).set_property("duration_seconds", _number(180))
+    root.commit()
+    assert overlay.get_version() == before
+    with pytest.raises(NotAllowed, match="transaction_open"):
+        overlay.prepare_schema_change(proposal)
+    with pytest.raises(NotAllowed, match="transaction_open"):
+        _check(overlay, prepared)
+    assert not observed
+    fixed = overlay.snapshot(committed=True)
+    fixed_report, fixed_rows = _check(fixed, fixed.prepare_schema_change(proposal))
+    assert fixed_report.eligible and {row.version for row in fixed_rows} == {before}
+    assert observed == [_number(125)]
+    overlay.rollback()
+    assert overlay.get_version() != before
+    report, rows = _check(overlay, prepared)
+    assert report.eligible and {row.version for row in rows} == {before}
+    assert observed == [_number(125), _number(125)]
+    assert overlay.get_instance(record).get_property("duration_seconds") == _number(180)
+
+
+def test_report_truthiness_guards_an_independent_active_writer():
+    catalog, _, root, concept, record = _setup()
+    peer = catalog.open(name="trial").get_handle("root")
+    prepared = root.prepare_schema_change(_proposal(root, concept))
+    peer.start_transaction()
+    item = peer.get_instance(record)
+    item.set_property("title", _text("Accepted"))
+    before = root.get_version()
+
+    class Decision:
+        def __bool__(self):
+            with pytest.raises(NotAllowed, match="migration_transaction_control"):
+                item.set_property("title", _text("Reentered"))
+            with pytest.raises(NotAllowed, match="migration_transaction_control"):
+                peer.commit()
+            return False
+
+    result = root.check_migrations(prepared, lambda row: Decision())
+    assert not result.complete and not result.eligible
+    assert sum(count for _, count in result.counts) == 1
+    assert root.get_version() == before and peer.in_transaction()
+    assert root.get_instance(record).get_property("title") == _text("Original")
+    peer.commit()
+    assert root.get_instance(record).get_property("title") == _text("Accepted")
+
+
 def test_retained_validator_issues_block_only_under_repair_policy_or_assignment():
     _, _, root, concept, record = _setup()
     original = next(
@@ -276,6 +484,50 @@ def test_retained_validator_issues_block_only_under_repair_policy_or_assignment(
     assert rows[0].outcome is MigrationOutcome.CONVERSION_FAILED
     assert rows[0].reason == "validator_failed"
     assert root.get_instance(record).get_property("duration_seconds") == _number(125)
+
+
+def test_copied_target_requires_declared_source_but_step_owned_output_is_readable():
+    _, _, root, concept, record = _setup()
+    root.start_transaction()
+    schema = root.get_instance(concept)
+    schema.define_property("parts", PropertyType.STRING, False)
+    schema.get_property_definition("parts").set_property("shape", _text("map"))
+    root.get_instance(record).set_keyed_property("parts", "old", _text("Original"))
+    root.commit()
+    allowed = next(
+        prop.identity
+        for prop in root.schema(concept)[concept].properties
+        if prop.name == "duration_seconds"
+    )
+    proposal = _proposal(root, concept, convert=True, input_definitions=(allowed,))
+
+    def copied_scalar(invocation, old, new):
+        new.get("title")
+
+    def copied_key_set(invocation, old, new):
+        new.keys("parts")
+
+    for converter in (copied_scalar, copied_key_set):
+        root.set_migration_runner(_Runner(converter))
+        result, rows = _check(root, root.prepare_schema_change(proposal))
+        assert result.complete and not result.eligible
+        assert rows[0].reason == "migration_dependency_missing"
+
+    def output(invocation, old, new):
+        assert old.get("duration_seconds") == _number(125)
+        new.set("title", _text("Changed"))
+        new.set("parts", _text("Written"), "old")
+        assert new.get("title") == _text("Changed")
+        assert new.get("parts", "old") == _text("Written")
+        with pytest.raises(NotAcceptable, match="migration_dependency_missing"):
+            new.keys("parts")
+
+    root.set_migration_runner(_Runner(output))
+    result, rows = _check(root, root.prepare_schema_change(proposal))
+    assert (
+        result.eligible and rows[0].outcome is MigrationOutcome.PASSES_AFTER_CONVERSION
+    )
+    assert root.get_instance(record).get_property("title") == _text("Original")
 
 
 def test_empty_overlay_binding_conflicts_and_cow_birth_view_is_retained():

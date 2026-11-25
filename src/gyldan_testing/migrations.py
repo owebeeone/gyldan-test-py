@@ -87,6 +87,7 @@ class _Binding:
     target_schema: MigrationSchemaSnapshot
     conflicts: tuple = ()
     unreadable: str | None = None
+    retained_cow: bool = False
 
     @property
     def unit(self):
@@ -216,6 +217,8 @@ def _pin(handle):
     """Capture topology and immutable publications under the short owner lock."""
     owner = handle._storage._session.owner
     with owner.lock:
+        if handle.in_transaction():
+            raise NotAllowed("transaction_open")
         if handle._fixed is not None:
             base = handle._fixed
         elif handle._storage._session.stale and handle._tx is not None:
@@ -223,7 +226,7 @@ def _pin(handle):
         else:
             base = _capture(handle._unit)
         publications = {unit.identity: pub for unit, pub in base}
-        affected = {handle._unit.identity: base}
+        scans = {handle._unit.identity: (base, False)}
         topology = {}
 
         def remember(view):
@@ -242,7 +245,11 @@ def _pin(handle):
 
         for unit, _ in base:
             remember(_project(unit, publications))
-        if handle._fixed is None and not handle._storage._session.stale:
+        if (
+            handle._fixed is None
+            and not handle._storage._session.stale
+            and not handle._unit.closed
+        ):
             pending = list(handle._unit.children)
             while pending:
                 unit = pending.pop()
@@ -252,18 +259,20 @@ def _pin(handle):
                     )
                 view = _capture(unit)
                 remember(view)
+                retained_cow = unit.mode.value == "cow"
+                scans[unit.identity] = (view, retained_cow)
                 if unit.mode.value == "overlay":
-                    affected[unit.identity] = view
                     pending.extend(unit.children)
         topology = tuple(topology[key] for key in sorted(topology))
         # Preparation obtains private candidate IDs without reserving or
         # consuming a model identity or creating a transaction attempt.
-        private_ids = tuple(_uuid(owner.ids()) for _ in range(1 + 2 * len(affected)))
+        count = 1 + sum(1 if retained_cow else 2 for _, retained_cow in scans.values())
+        private_ids = tuple(_uuid(owner.ids()) for _ in range(count))
         if len(set(private_ids)) != len(private_ids) or any(
             value in owner.used or value in owner.reserved for value in private_ids
         ):
             raise NotAcceptable("duplicate_id")
-        return base, affected, topology, private_ids
+        return base, scans, topology, private_ids
 
 
 def _snapshot(identity, subject, view, graph):
@@ -300,7 +309,13 @@ def _prepare(handle, proposal):
     migration, *snapshot_ids = private_ids
     ids = iter(snapshot_ids)
     bindings = []
-    for identity, source in sorted(views.items()):
+    for identity, (source, retained_cow) in sorted(views.items()):
+        if retained_cow:
+            snapshot = _snapshot(next(ids), subject, source, _graph(source))
+            bindings.append(
+                _Binding(source, source, snapshot, snapshot, retained_cow=True)
+            )
+            continue
         target = tuple(
             (unit, publication if unit is handle._unit else current)
             for unit, current in source
@@ -439,6 +454,11 @@ class _Record:
         else:
             self._view, self._schema = binding.target, binding.target_schema
         self._properties = _definitions(self._view, actual)
+        self._source_properties = (
+            self._properties
+            if side == "source"
+            else _definitions(binding.source, actual)
+        )
         if all(concept.identity != actual for concept in self._schema.graph):
             graph = _normalize_graph(
                 _descriptors(self._view, (actual,)).values(), _version(self._view)
@@ -451,12 +471,14 @@ class _Record:
         if not self._lifetime.active:
             raise NotAllowed("migration_context_ended")
 
-    def _evidence(self, kind, payload, name="", key=_UNKEYED, definition=None):
+    def _evidence(
+        self, kind, payload, name="", key=_UNKEYED, definition=None, *, record=None
+    ):
         self._scan.reads.append(
             MigrationReadEvidence(
                 self._scan.binding.unit.identity,
                 self._schema.anchor,
-                self._id,
+                self._id if record is None else record,
                 None if definition is None else definition.identity,
                 name,
                 key,
@@ -494,32 +516,45 @@ class _Record:
 
     def _slot(self, name, key):
         selector = _slot(self._id, name, key)
+        if self._result is not None and selector in self._result.owned:
+            return self._result.owned[selector], [
+                "step",
+                self._scan.prepared._migration,
+            ]
         value, origin = _origin_slot(self._view, selector)
-        if self._result is not None:
-            if selector in self._result.owned:
-                return self._result.owned[selector], [
-                    "step",
-                    self._scan.prepared._migration,
-                ]
-            if selector not in self._result.values and value is not None:
-                return None, None
+        if self._side == "target" and not self._copied(name) and value is not None:
+            return None, None
         return value, origin
+
+    def _copied(self, name):
+        return _same_binding(
+            self._source_properties.get(name), self._properties.get(name)
+        )
 
     def get(self, property, key=None):
         self._check()
         name = _text(property, nonempty=True)
-        self._check_input(name)
-        return self._read_slot(name, QueryKey(key))
+        key = QueryKey(key)
+        self._check_input(name, key)
+        return self._read_slot(name, key)
 
-    def _check_input(self, name):
-        definition = self._properties.get(name)
+    def _check_input(self, name, key=None):
         inputs = self._scan.prepared.proposal.input_definitions
-        if (
-            self._side == "source"
-            and definition is not None
-            and inputs
-            and definition.identity not in inputs
-        ):
+        if not inputs:
+            return
+        definition = self._properties.get(name)
+        if self._side == "target":
+            if not self._copied(name):
+                return
+            # Full-key reads also inspect the copied source key set.
+            if (
+                key is not None
+                and self._result is not None
+                and (_slot(self._id, name, key) in self._result.owned)
+            ):
+                return
+            definition = self._source_properties[name]
+        if definition is not None and definition.identity not in inputs:
             raise NotAcceptable("migration_dependency_missing")
 
     def _read_slot(self, name, key, *, raw=False):
@@ -578,21 +613,8 @@ class _Record:
         self._check()
         identity = _uuid(target_uuid)
         actual, origin = _visible_record(self._view, identity)
+        self._evidence("existence", [actual, origin], record=identity)
         if actual is None:
-            self._scan.reads.append(
-                MigrationReadEvidence(
-                    self._scan.binding.unit.identity,
-                    self._schema.anchor,
-                    identity,
-                    None,
-                    "",
-                    _UNKEYED,
-                    "existence",
-                    self._scan.prepared._migration,
-                    self._side,
-                    read_digest("existence", [None, origin]),
-                )
-            )
             raise NotThere("reference")
         result = None
         if self._side == "target" and actual in self._scan.affected:
@@ -602,7 +624,7 @@ class _Record:
         record = _Record(
             self._scan, self._lifetime, self._side, identity, actual, result
         )
-        record._existence()
+        record._record_schema()
         return record
 
 
@@ -651,7 +673,9 @@ class _Scan:
         self.binding = binding
         self.affected = (
             frozenset()
-            if binding.unreadable is not None or binding.conflicts
+            if binding.retained_cow
+            or binding.unreadable is not None
+            or binding.conflicts
             else frozenset(
                 _affected_concepts(binding.source, prepared.proposal.subject_concept)
             )
@@ -678,6 +702,7 @@ class _Scan:
         old = _Record(self, lifetime, "source", identity, actual)
         new = _Target(self, lifetime, "target", identity, actual, result)
         issues = []
+        masks = []
         try:
             old._existence()
             new._existence()
@@ -715,13 +740,14 @@ class _Scan:
                             for key in stored
                         )
                     else:
-                        for key in stored:
-                            result.owned[_slot(identity, name, key)] = None
+                        masks.extend(_slot(identity, name, key) for key in stored)
             if self.prepared.proposal.script is not None and (
                 issue := self._invoke(old, new)
             ):
                 result.issues = (issue,)
                 return result
+            for slot in masks:
+                result.owned.setdefault(slot, None)
             issues.extend(self._validate(new))
             if not any(issue.blocks for issue in issues):
                 self._project(new)
@@ -813,10 +839,10 @@ class _Scan:
     def _validate(self, new):
         proposal = self.prepared.proposal
         for definition in sorted(new._properties.values(), key=lambda prop: prop.name):
-            keys = (_UNKEYED, *new.keys(definition.name))
+            keys = (_UNKEYED, *new._read_keys(definition.name))
             for key in keys:
                 selector = _slot(new._id, definition.name, key)
-                value = new.get(definition.name, key)
+                value = new._read_slot(definition.name, key)
                 stored = value is not None
                 outcome, blocking = Outcome.REPAIR_REQUIRED, True
                 try:
@@ -855,25 +881,16 @@ class _Scan:
             raise NotAcceptable("property_type_mismatch")
         if value.property_type is T.CONCEPT_INSTANCE and value.value is not None:
             actual, origin = _visible_record(new._view, value.value)
-            new._scan.reads.append(
-                MigrationReadEvidence(
-                    new._scan.binding.unit.identity,
-                    new._schema.anchor,
-                    value.value,
-                    None,
-                    "",
-                    _UNKEYED,
-                    "existence",
-                    new._scan.prepared._migration,
-                    "target",
-                    read_digest("existence", [actual, origin]),
-                )
-            )
+            new._evidence("existence", [actual, origin], record=value.value)
             if actual is None:
                 raise NotAcceptable("invisible_reference")
             target = _field(definition, "target_concept")
-            if target is not None and not _is_a(new._view, actual, target):
-                raise NotAcceptable("reference_target_mismatch")
+            if target is not None:
+                new._evidence(
+                    "schema", [actual, new._schema.digest.hex()], record=value.value
+                )
+                if not _is_a(new._view, actual, target):
+                    raise NotAcceptable("reference_target_mismatch")
         validator = dict(definition.metadata).get("validator")
         if validator is not None:
             _validate_rule(validator, definition.property_type, value)
@@ -893,15 +910,17 @@ class _Scan:
                     for key, _ in _entries(new._view, new._id, name, patch)
                 )
             )
-            if keys != new.keys(name):
+            if keys != new._read_keys(name):
                 raise NotAcceptable("invalid_migration_result")
             for key in (_UNKEYED, *keys):
                 value = _raw(new._view, _slot(new._id, name, key), patch)
-                if (None if value is _ABSENT else value) != new.get(name, key):
+                if (None if value is _ABSENT else value) != new._read_slot(name, key):
                     raise NotAcceptable("invalid_migration_result")
 
 
 def _report_rows(prepared, binding, scan):
+    if binding.retained_cow:
+        return
     if binding.unreadable is not None:
         yield None, None, _Issue(Outcome.UNREADABLE, binding.unreadable, True)
         return
@@ -957,6 +976,8 @@ def _check_migrations(handle, prepared, report):
         or prepared._runtime_database is not owner.identity
     ):
         raise NotAllowed("migration_token_stale")
+    if handle.in_transaction():
+        raise NotAllowed("transaction_open")
     if not callable(report):
         raise NotAcceptable("invalid_migration")
     counts = dict.fromkeys(Outcome, 0)
@@ -971,25 +992,24 @@ def _check_migrations(handle, prepared, report):
             counts_for_handle[issue.outcome] += 1
             blocking_for_handle += issue.blocks
             complete = complete and issue.outcome is not Outcome.UNREADABLE
+            row = MigrationReportRow(
+                prepared._database_uuid,
+                binding.unit.identity,
+                binding.unit.label,
+                binding.source_schema.anchor,
+                identity,
+                actual,
+                issue.definition,
+                issue.property,
+                issue.key,
+                prepared._migration,
+                prepared._migration,
+                issue.outcome,
+                issue.reason,
+                issue.blocks,
+            )
             with migration_callback():
-                keep_going = report(
-                    MigrationReportRow(
-                        prepared._database_uuid,
-                        binding.unit.identity,
-                        binding.unit.label,
-                        binding.source_schema.anchor,
-                        identity,
-                        actual,
-                        issue.definition,
-                        issue.property,
-                        issue.key,
-                        prepared._migration,
-                        prepared._migration,
-                        issue.outcome,
-                        issue.reason,
-                        issue.blocks,
-                    )
-                )
+                keep_going = bool(report(row))
             if not keep_going:
                 complete = False
                 stop = True
