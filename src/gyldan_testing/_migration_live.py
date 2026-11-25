@@ -748,7 +748,7 @@ class ReadCapture:
         attached = self._materialize(candidates)
         return len(attached.intersection(selected))
 
-    def _materialize(self, candidates):
+    def _materialize(self, candidates, *, attach=True):
         self._batch = {}
         self._prefixes = dict(self._accepted_prefixes)
         self._dependencies = {}
@@ -761,7 +761,7 @@ class ReadCapture:
                 self._evaluate(dependency, kind, pending)
             attached = (
                 self._attach()
-                if self._batch and self.mode is MigrationMode.LIVE
+                if attach and self._batch and self.mode is MigrationMode.LIVE
                 else set()
             )
             self.results.update(self._batch)
@@ -775,6 +775,35 @@ class ReadCapture:
     def reader(self, record):
         self.access(record)
         return self.view, self._logical()
+
+    def inspect(self, record, actual):
+        path = self._pending_path(record, actual)
+        if path:
+            self._materialize(((record, actual, path),), attach=False)
+        return self._logical()
+
+    def attach_inspected(self, tx, records):
+        results = [self.results[record] for record in records if record in self.results]
+        if not results:
+            return tx
+        selected = frozenset(records)
+        if any(
+            dependency in self.results and dependency not in selected
+            for result in results
+            for dependency, _ in result.dependencies
+        ):
+            raise NotAcceptable("migration_dependency_missing")
+        return _receipt_batch(self.handle, tx, results, self._accepted_prefixes)
+
+    def merge_trial(self, source, record, actual, path):
+        self._batch, self._prefixes, self._dependencies = {}, {}, {}
+        try:
+            result = self._run(record, actual, path, merge_source=source)
+            if any(dependency != record for dependency in self._dependencies):
+                raise NotAcceptable("migration_dependency_missing")
+            return result
+        finally:
+            self._batch = self._prefixes = self._dependencies = None
 
     def _evaluate(self, record, actual, path):
         if record in self._batch:
@@ -802,8 +831,12 @@ class ReadCapture:
         prefix = tuple((unit, unit.envelope.history[0]) for unit, _ in exact[:boundary])
         return prefix + exact[boundary:]
 
-    def _run(self, record, actual, path, *, prefix_only=False):
-        source = _receiving_source(self.owner, self.view, path[0].source.anchor)
+    def _run(self, record, actual, path, *, prefix_only=False, merge_source=None):
+        source = (
+            _receiving_source(self.owner, self.view, path[0].source.anchor)
+            if merge_source is None
+            else merge_source
+        )
         source_version = _version(source)
         terminal_step = self._path_for(actual)[-1].edge.identity
         if _identity(source, record) != actual:
@@ -853,11 +886,12 @@ class ReadCapture:
             # A newly created receiver can derive its binding through an
             # ancestor. Invocation ownership always belongs to the receiver.
             binding = _Binding(material, material, step.source, step.target)
-            reference_view = (
-                (self.view, self.tx)
-                if step.edge.identity == terminal_step
-                else (self._receiving_target(step.target.anchor), None)
-            )
+            if merge_source is not None:
+                reference_view = material, None
+            elif step.edge.identity == terminal_step:
+                reference_view = self.view, self.tx
+            else:
+                reference_view = self._receiving_target(step.target.anchor), None
             scan = _Scan(
                 _Invocation(
                     step.edge.proposal,

@@ -9,11 +9,12 @@ from gyldan_core import (
     NotAllowed,
     NotThere,
     PropertyDescriptor,
+    PropertyKey,
     SchemaChanged,
     WriterBusy,
 )
 from gyldan_core import PropertyType as T
-from gyldan_core.migrations import ValidatorRetention
+from gyldan_core.migrations import ValidatorRetention, encode_version
 from gyldan_core.validation import value
 from gyldan_testing import _migration_metadata as metadata
 from test_live_migration import _proposal, _settings, _split, _world, number
@@ -777,6 +778,568 @@ def _publish_note(root, subject, field="note"):
     _stage(root, prepared, token)
     root.commit()
     return root.get_instance(subject).get_property("migration_head").value
+
+
+def test_cow_publishes_and_materializes_local_chain_at_its_exact_birth():
+    catalog, root, subject, (record, _), runner = _world()
+    parent_birth = root.get_version()
+    cow = root.create_handle(HandleEnum.COW)
+    birth = cow.get_version()
+    assert birth.layers[1:] == parent_birth.layers
+    cow.start_transaction()
+    cow.get_instance(record).set_property("seconds", number(191))
+    cow.commit()
+    old = cow.get_version()
+
+    root.start_transaction()
+    root.get_instance(record).set_property("seconds", number(433))
+    root.commit()
+    parent_step = _publish_note(root, subject)
+    parent_latest = root.get_version()
+    assert cow.get_version() == old and parent_latest != parent_birth
+    with pytest.raises(NotThere, match="instance"):
+        cow.get_instance(parent_step)
+
+    fail_last = False
+
+    def combine(old, new):
+        assert old.get("seconds") is None
+        new.set(
+            "duration",
+            number(old.get("minutes").value * 60 + old.get("remainder").value),
+        )
+
+    def scale(old, new):
+        assert old.get("minutes") is None and old.get("remainder") is None
+        if fail_last:
+            raise ValueError("late step failed")
+        new.set("milliseconds", number(old.get("duration").value * 1_000))
+
+    runner.converters.update(Split=_split, Combine=combine, Scale=scale)
+    steps, schemas = [], []
+    for name, added, removed in (
+        ("split", ("minutes", "remainder"), ("seconds",)),
+        ("combine", ("duration",), ("minutes", "remainder")),
+        ("scale", ("milliseconds",), ("duration",)),
+    ):
+        source_version = cow.get_version()
+        proposal = _proposal(
+            cow, subject, name, add=added, drop=removed, depends_on=tuple(steps[-1:])
+        )
+        prepared, assessed = _assess(cow, proposal)
+        assert assessed.eligible and not cow.in_transaction()
+        cow.start_transaction()
+        _stage(cow, prepared, assessed)
+        step = cow.get_instance(subject).get_property("migration_head").value
+        cow.commit()
+        steps.append(step)
+        migration = cow.get_instance(step)
+        source = migration.get_property("source_schema").value
+        target = migration.get_property("target_schema").value
+        schemas.append((source, target))
+        assert cow.get_instance(source).get_property("view") == metadata.json_text(
+            encode_version(source_version)
+        )
+        assert cow.get_instance(target).get_property("view") == metadata.json_text(
+            encode_version(cow.get_version())
+        )
+        assert cow.get_version().layers[1:] == parent_birth.layers
+        assert root.get_version() == parent_latest
+        with pytest.raises(NotThere, match="store_property"):
+            cow.get_keyed_property("migration_applied", f"{record}/{target}")
+
+    selectors = [f"{record}/{target}" for _, target in schemas]
+    before = cow.get_version()
+    cow.start_transaction()
+    attempt = cow.transaction_info()
+    calls = len(runner.calls)
+    fail_last = True
+    with pytest.raises(MigrationFailed) as error:
+        cow.get_instance(record).get_property("milliseconds")
+    assert error.value.migration_uuid == steps[-1] and error.value.record_uuid == record
+    assert [call.migration for call in runner.calls[calls:]] == steps
+    assert cow.transaction_info() == attempt and cow.get_version() == before
+    for selector in selectors:
+        with pytest.raises(NotThere, match="store_property"):
+            cow.get_keyed_property("migration_applied", selector)
+
+    fail_last = False
+    calls = len(runner.calls)
+    live = cow.get_instance(record)
+    assert live.get_property("milliseconds") == number(191_000)
+    assert live.get_instance_id() == record and live.get_concept_id() == subject
+    invocations = runner.calls[calls:]
+    assert [call.migration for call in invocations] == steps
+    assert all(call.transaction == attempt.attempt for call in invocations)
+    assert all(call.source_capture.version == old for call in invocations)
+    pointer = cow.get_keyed_property("migration_applied", selectors[-1])
+    cow.commit()
+    calls = len(runner.calls)
+
+    recovered_root = catalog.open(name="reference").get_handle("root")
+    recovered = next(
+        child for child in recovered_root.iterator() if child.get_id() == cow.get_id()
+    )
+    assert recovered.get_version() == cow.get_version()
+    assert recovered.get_instance(record).get_property("milliseconds") == number(
+        191_000
+    )
+    assert recovered.get_keyed_property("migration_applied", selectors[-1]) == pointer
+    receipt = recovered.get_instance(pointer.value)
+    assert receipt.get_property("path") == metadata.json_text(steps)
+    assert receipt.get_property("source_schema").value == schemas[0][0]
+    assert receipt.get_property("target_schema").value == schemas[-1][1]
+    assert receipt.get_property("source_version") == metadata.json_text(
+        encode_version(old)
+    )
+    for selector in selectors[:-1]:
+        with pytest.raises(NotThere, match="store_property"):
+            recovered.get_keyed_property("migration_applied", selector)
+    assert recovered.at(birth).get_instance(record).get_property("seconds") == number(
+        125
+    )
+    assert recovered.at(old).get_instance(record).get_property("seconds") == number(191)
+    assert recovered_root.get_version() == parent_latest
+    parent = recovered_root.at(parent_latest)
+    assert parent.get_instance(record).get_property("seconds") == number(433)
+    assert (
+        parent.get_instance(subject).get_property("migration_head").value == parent_step
+    )
+    for step in steps:
+        with pytest.raises(NotThere, match="instance"):
+            parent.get_instance(step)
+    assert len(runner.calls) == calls and not recovered.in_transaction()
+
+
+def _publish_merge_split(handle, subject, *, inputs=("seconds",)):
+    current = handle.schema(subject)[subject]
+    proposal = _split_proposal(handle, subject)
+    proposal = replace(
+        proposal,
+        input_definitions=tuple(
+            prop.identity for prop in current.properties if prop.name in inputs
+        ),
+        output_definitions=tuple(
+            prop.identity
+            for prop in proposal.target_graph[0].properties
+            if prop.name in ("minutes", "remainder")
+        ),
+    )
+    prepared, assessed = _assess(handle, proposal)
+    assert assessed.eligible
+    handle.start_transaction()
+    _stage(handle, prepared, assessed)
+    step = handle.get_instance(subject).get_property("migration_head").value
+    handle.commit()
+    return step
+
+
+@pytest.mark.parametrize("all_fields", [False, True])
+def test_merge_old_cow_values_through_the_receiving_parents_approved_edge(all_fields):
+    catalog, root, subject, (record, _), runner = _world()
+    receiver = root.create_handle(HandleEnum.COW)
+    child = receiver.create_handle(HandleEnum.COW)
+    child.start_transaction()
+    old = child.get_instance(record)
+    old.set_property("seconds", number(311))
+    old.set_property("title", metadata.text("changed"))
+    new = child.get_instance(subject).get_concept_builder("")
+    new.set_property("seconds", number(421))
+    created = new.build()
+    child.commit()
+    child_version = child.get_version()
+    root_version = root.get_version()
+    runner.converters["Split"] = _split
+    step = _publish_merge_split(receiver, subject)
+    target = receiver.get_instance(step).get_property("target_schema").value
+    before = receiver.get_version()
+    with pytest.raises(NotThere, match="store_property"):
+        receiver.get_keyed_property("migration_applied", f"{record}/{target}")
+
+    if all_fields:
+        change = child.merge()
+    else:
+        change = child.merge_to_parent(
+            {PropertyKey(item, "seconds", None) for item in (record, created)}
+        )
+    assert change == before.layers[0].change_number + 1
+    assert child.get_version() == child_version and root.get_version() == root_version
+    assert child.get_instance(record).get_property("seconds") == number(311)
+    assert root.get_instance(record).get_property("seconds") == number(125)
+    assert receiver.get_instance(record).get_property("title") == metadata.text(
+        "changed" if all_fields else "original"
+    )
+    pointers = {}
+    for identity, seconds, kind in (
+        (record, 311, "converted"),
+        (created, 421, "created"),
+    ):
+        current = receiver.get_instance(identity)
+        assert current.get_property("minutes") == number(seconds // 60)
+        assert current.get_property("remainder") == number(seconds % 60)
+        assert (
+            current.get_instance_id() == identity
+            and current.get_concept_id() == subject
+        )
+        pointer = receiver.get_keyed_property(
+            "migration_applied", f"{identity}/{target}"
+        )
+        pointers[identity] = pointer
+        assert receiver.get_instance(pointer.value).get_property(
+            "kind"
+        ) == metadata.text(kind)
+    assert not receiver.in_transaction() and not child.in_transaction()
+    receiver_version = receiver.get_version()
+
+    with pytest.raises(NotAcceptable, match="migration_dependency_missing"):
+        receiver.merge_to_parent({PropertyKey(record, "minutes", None)})
+    assert (root.get_version(), receiver.get_version(), child.get_version()) == (
+        root_version,
+        receiver_version,
+        child_version,
+    )
+    with pytest.raises(NotThere, match="instance"):
+        root.get_instance(step)
+    reopened_root = catalog.open(name="reference").get_handle("root")
+    reopened = next(
+        handle
+        for handle in reopened_root.iterator()
+        if handle.get_id() == receiver.get_id()
+    )
+    assert reopened.get_version() == receiver_version
+    for identity, pointer in pointers.items():
+        assert (
+            reopened.get_keyed_property("migration_applied", f"{identity}/{target}")
+            == pointer
+        )
+    assert reopened.get_instance(record).get_property("minutes") == number(5)
+    assert not reopened.in_transaction()
+
+
+def test_merge_materializes_only_real_mapped_effects_and_uses_receiving_runner():
+    _, root, subject, (record, _), runner = _world()
+    child = root.create_handle(HandleEnum.COW)
+    child.set_migration_runner(None)
+    root.start_transaction()
+    root.get_instance(subject).define_property("comment", T.STRING, False)
+    root.commit()
+    runner.converters["Split"] = _split
+    step = _publish_merge_split(root, subject)
+    target = root.get_instance(step).get_property("target_schema").value
+    selection = {PropertyKey(record, "seconds", None)}
+    before = root.get_version()
+
+    assert child.merge_to_parent(selection) == before.layers[0].change_number
+    assert root.get_version() == before and not root.in_transaction()
+    with pytest.raises(NotThere, match="store_property"):
+        root.get_keyed_property("migration_applied", f"{record}/{target}")
+
+    root.start_transaction()
+    root.get_instance(record).set_property("minutes", number(9))
+    root.commit()
+    receipt = root.get_keyed_property("migration_applied", f"{record}/{target}")
+    child.start_transaction()
+    child.get_instance(record).set_property("seconds", number(181))
+    child.commit()
+    assert child.merge_to_parent(selection) == before.layers[0].change_number + 2
+    assert root.get_instance(record).get_property("minutes") == number(3)
+    assert root.get_instance(record).get_property("remainder") == number(1)
+    assert root.get_keyed_property("migration_applied", f"{record}/{target}") == receipt
+    assert child.get_instance(record).get_property("seconds") == number(181)
+
+
+def test_merge_migrated_keyed_input_requires_all_visible_keys():
+    _, root, subject, (record, other), runner = _world()
+    root.start_transaction()
+    definition = root.get_instance(subject).define_property("parts", T.NUMBER, False)
+    for identity in (record, other):
+        for key, seconds in (("a", 12), ("b", 30)):
+            root.get_instance(identity).set_keyed_property(
+                "parts", key, number(seconds)
+            )
+    root.commit()
+    child = root.create_handle(HandleEnum.COW)
+    child.start_transaction()
+    child.get_instance(record).set_keyed_property("parts", "a", number(21))
+    child.commit()
+
+    def combine(old, new):
+        new.set(
+            "total",
+            number(sum(old.get("parts", key).value for key in old.keys("parts"))),
+        )
+
+    runner.converters["Combine"] = combine
+    proposal = _proposal(root, subject, "combine", add=("total",), drop=("parts",))
+    output = next(
+        prop.identity
+        for prop in proposal.target_graph[0].properties
+        if prop.name == "total"
+    )
+    proposal = replace(
+        proposal, input_definitions=(definition,), output_definitions=(output,)
+    )
+    prepared, assessed = _assess(root, proposal)
+    assert assessed.eligible
+    root.start_transaction()
+    _stage(root, prepared, assessed)
+    root.commit()
+    before, child_before = root.get_version(), child.get_version()
+    assert not root.in_transaction()
+
+    with pytest.raises(NotAcceptable, match="migration_dependency_missing"):
+        child.merge_to_parent({PropertyKey(record, "parts", "a")})
+    assert root.get_version() == before and child.get_version() == child_before
+    assert not root.in_transaction() and not child.in_transaction()
+    assert child.merge_to_parent(
+        {PropertyKey(record, "parts", key) for key in ("a", "b")}
+    ) == (before.layers[0].change_number + 1)
+    assert root.get_instance(record).get_property("total") == number(51)
+    assert child.get_instance(record).get_keyed_property("parts", "b") == number(30)
+
+
+def test_merge_keeps_selected_compatible_input_and_maps_explicit_new_record_absence():
+    _, root, subject, (record, _), runner = _world()
+    child = root.create_handle(HandleEnum.COW)
+    child.start_transaction()
+    child.get_instance(record).set_property("seconds", number(181))
+    new = child.get_instance(subject).get_concept_builder("")
+    new.set_property("title", metadata.text("absence"))
+    created = new.build()
+    child.commit()
+
+    def derive(old, new):
+        seconds = old.get("seconds")
+        new.set("minutes", number((61 if seconds is None else seconds.value) // 60))
+
+    runner.converters["Derive"] = derive
+    proposal = _proposal(root, subject, "derive", add=("minutes",))
+    definitions = {
+        prop.name: prop.identity for prop in proposal.target_graph[0].properties
+    }
+    proposal = replace(
+        proposal,
+        input_definitions=(definitions["seconds"],),
+        output_definitions=(definitions["minutes"],),
+    )
+    prepared, assessed = _assess(root, proposal)
+    assert assessed.eligible
+    root.start_transaction()
+    _stage(root, prepared, assessed)
+    root.commit()
+
+    child.merge_to_parent(
+        {
+            PropertyKey(record, "seconds", None),
+            PropertyKey(created, "seconds", None),
+            PropertyKey(created, "title", None),
+        }
+    )
+    assert root.get_instance(record).get_property("seconds") == number(181)
+    assert root.get_instance(record).get_property("minutes") == number(3)
+    assert root.get_instance(created).get_property_or("seconds") is None
+    assert root.get_instance(created).get_property("minutes") == number(1)
+    assert root.get_instance(created).get_property("title") == metadata.text("absence")
+    assert not root.in_transaction() and not child.in_transaction()
+
+
+def test_merge_does_not_authorize_an_input_reintroduced_after_an_identity_drop():
+    _, root, subject, (record, other), runner = _world()
+    original = next(
+        prop
+        for prop in root.schema(subject)[subject].properties
+        if prop.name == "seconds"
+    )
+    root.start_transaction()
+    for identity in (record, other):
+        root.get_instance(identity).remove_property("seconds")
+    root.commit()
+    child = root.create_handle(HandleEnum.COW)
+    child.start_transaction()
+    child.get_instance(record).set_property("seconds", number(181))
+    child.commit()
+
+    def publish(proposal):
+        prepared, assessed = _assess(root, proposal)
+        assert assessed.eligible
+        root.start_transaction()
+        _stage(root, prepared, assessed)
+        step = root.get_instance(subject).get_property("migration_head").value
+        root.commit()
+        return step
+
+    drop = publish(
+        replace(
+            _proposal(root, subject, "drop", add=(), drop=("seconds",)), script=None
+        )
+    )
+    restore = _proposal(root, subject, "restore", add=(), depends_on=(drop,))
+    graph = restore.target_graph[0]
+    restored = publish(
+        replace(
+            restore,
+            target_graph=(replace(graph, properties=(*graph.properties, original)),),
+            script=None,
+        )
+    )
+
+    def use(old, new):
+        seconds = old.get("seconds")
+        new.set("score", number(0 if seconds is None else seconds.value))
+
+    runner.converters["Use"] = use
+    consume = _proposal(
+        root, subject, "use", add=("score",), drop=("seconds",), depends_on=(restored,)
+    )
+    output = next(
+        prop.identity
+        for prop in consume.target_graph[0].properties
+        if prop.name == "score"
+    )
+    final = publish(
+        replace(
+            consume,
+            input_definitions=(original.identity,),
+            output_definitions=(output,),
+        )
+    )
+
+    before, child_before = root.get_version(), child.get_version()
+    calls = len(runner.calls)
+    with pytest.raises(NotAcceptable, match="migration_dependency_missing"):
+        child.merge_to_parent({PropertyKey(record, "seconds", None)})
+    assert root.get_version() == before and child.get_version() == child_before
+    assert child.get_instance(record).get_property("seconds") == number(181)
+    assert root.get_instance(subject).get_property("migration_head").value == final
+    assert not root.in_transaction() and not child.in_transaction()
+    assert len(runner.calls) == calls
+
+
+def test_merge_carries_declared_outputs_into_the_next_committed_edge():
+    _, root, subject, (record, _), runner = _world()
+    child = root.create_handle(HandleEnum.COW)
+    child.start_transaction()
+    child.get_instance(record).set_property("seconds", number(181))
+    child.commit()
+    runner.converters["Split"] = _split
+    split = _publish_merge_split(root, subject)
+
+    def recombine(old, new):
+        minutes, seconds = old.get("minutes").value, old.get("remainder").value
+        new.set("milliseconds", number((minutes * 60 + seconds) * 1000))
+
+    runner.converters["Recombine"] = recombine
+    proposal = _proposal(
+        root,
+        subject,
+        "recombine",
+        add=("milliseconds",),
+        drop=("minutes", "remainder"),
+        depends_on=(split,),
+    )
+    current = root.schema(subject)[subject]
+    proposal = replace(
+        proposal,
+        input_definitions=tuple(
+            prop.identity
+            for prop in current.properties
+            if prop.name in ("minutes", "remainder")
+        ),
+        output_definitions=tuple(
+            prop.identity
+            for prop in proposal.target_graph[0].properties
+            if prop.name == "milliseconds"
+        ),
+    )
+    prepared, assessed = _assess(root, proposal)
+    assert assessed.eligible
+    root.start_transaction()
+    _stage(root, prepared, assessed)
+    step = root.get_instance(subject).get_property("migration_head").value
+    root.commit()
+    target = root.get_instance(step).get_property("target_schema").value
+
+    child.merge_to_parent({PropertyKey(record, "seconds", None)})
+    assert root.get_instance(record).get_property("milliseconds") == number(181_000)
+    assert child.get_instance(record).get_property("seconds") == number(181)
+    pointer = root.get_keyed_property("migration_applied", f"{record}/{target}")
+    assert root.get_instance(pointer.value).get_property("path") == metadata.json_text(
+        [split, step]
+    )
+    assert not root.in_transaction() and not child.in_transaction()
+
+
+def test_merge_refuses_divergent_paths_but_keeps_compatible_selections():
+    _, root, subject, (record, _), runner = _world()
+    settings, _ = _settings(root)
+    child = root.create_handle(HandleEnum.COW)
+    child.start_transaction()
+    child.get_instance(record).set_property("title", metadata.text("child"))
+    config = child.get_instance(settings)
+    child.get_instance(config.get_concept_id()).define_property(
+        "unrelated", T.STRING, False
+    )
+    config.set_property("unrelated", metadata.text("ordinary"))
+    child.commit()
+    runner.converters["Split"] = _split
+    receiving_step = _publish_merge_split(root, subject)
+
+    def rescale(old, new):
+        new.set("duration", number(old.get("seconds").value * 1000))
+
+    runner.converters["Rescale"] = rescale
+    proposal = _proposal(
+        child, subject, "rescale", add=("duration",), drop=("seconds",)
+    )
+    proposal = replace(
+        proposal,
+        input_definitions=(
+            next(
+                prop.identity
+                for prop in child.schema(subject)[subject].properties
+                if prop.name == "seconds"
+            ),
+        ),
+        output_definitions=(
+            next(
+                prop.identity
+                for prop in proposal.target_graph[0].properties
+                if prop.name == "duration"
+            ),
+        ),
+    )
+    prepared, assessed = _assess(child, proposal)
+    assert assessed.eligible
+    child.start_transaction()
+    _stage(child, prepared, assessed)
+    child_step = child.get_instance(subject).get_property("migration_head").value
+    child.commit()
+    child.set_migration_runner(None)
+    before, child_before = root.get_version(), child.get_version()
+
+    with pytest.raises(NotAcceptable, match="migration_conflict"):
+        child.merge_to_parent({PropertyKey(record, "duration", None)})
+    with pytest.raises(NotAcceptable, match="migration_conflict"):
+        child.merge()
+    assert root.get_version() == before and child.get_version() == child_before
+    with pytest.raises(NotThere, match="instance"):
+        root.get_instance(child_step)
+    assert not root.in_transaction() and not child.in_transaction()
+
+    child.merge_to_parent(
+        {PropertyKey(record, "title", None), PropertyKey(settings, "unrelated", None)}
+    )
+    assert child.get_version() == child_before
+    assert root.get_instance(record).get_property("title") == metadata.text("child")
+    assert root.get_instance(record).get_property("minutes") == number(2)
+    assert root.get_instance(settings).get_property("unrelated") == metadata.text(
+        "ordinary"
+    )
+    assert (
+        root.get_instance(subject).get_property("migration_head").value
+        == receiving_step
+    )
+    assert not root.in_transaction() and not child.in_transaction()
 
 
 def _ordinary_task(root, name="Task", parent=None):

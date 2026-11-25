@@ -9,6 +9,7 @@ from gyldan_core import (
     WriterBusy,
 )
 
+from . import _migration_merge as migration
 from .schema import (
     _definitions,
     _slot,
@@ -71,9 +72,17 @@ def _merge(child, keys, *, parent=None):
                     ),
                 )
             )
+            selected = [
+                slot
+                for slot in selected
+                if not migration.private_slot(
+                    view, tx.base, slot, all_fields=keys is AllKeysEnum.ALL
+                )
+            ]
             created = {}
             edits = {}
             visited = set()
+            missing = []
 
             def include(identity):
                 if (
@@ -85,12 +94,16 @@ def _merge(child, keys, *, parent=None):
                 concept = _identity(view, identity)
                 if concept is _ABSENT:
                     raise NotAcceptable("missing_merge_dependency")
+                if migration.internal(view, identity):
+                    raise NotAcceptable("migration_dependency_missing")
                 include(concept)
                 created[identity] = concept
                 # Copy all fields for an instance newly entering the parent;
                 # existing instances receive only selected fields below.
                 for slot in _slots(view):
-                    if slot.record_id == identity:
+                    if slot.record_id == identity and not migration.internal_slot(
+                        view, slot
+                    ):
                         value = _raw(view, slot)
                         if value is not _ABSENT:
                             edits[slot] = value
@@ -102,15 +115,26 @@ def _merge(child, keys, *, parent=None):
 
             if keys is AllKeysEnum.ALL:
                 for identity in view[0][1].created:
-                    include(identity)
+                    if not migration.internal(view, identity):
+                        include(identity)
             for slot in selected:
                 value = _raw(view, slot)
                 if value is _ABSENT:
                     if _identity(tx.base, slot.record_id, tx) is not _ABSENT:
                         edits[slot] = _DELETED
+                    else:
+                        missing.append(slot)
                     continue
                 include(slot.record_id)
                 concept = _identity(view, slot.record_id)
+                if migration.managed(view, tx.base, concept):
+                    if (
+                        value.property_type is PropertyType.CONCEPT_INSTANCE
+                        and value.value is not None
+                    ):
+                        include(value.value)
+                    edits[slot] = value
+                    continue
                 definition = _definitions(view, concept).get(slot.property_name)
                 if definition is None:
                     raise NotAcceptable("undefined_merge_property")
@@ -127,9 +151,22 @@ def _merge(child, keys, *, parent=None):
                 ):
                     include(value.value)
                 edits[slot] = value
+            for slot in missing:
+                actual = created.get(slot.record_id, _ABSENT)
+                if migration.managed(view, tx.base, actual):
+                    edits[slot] = _DELETED
             candidate = parent._stage(created=created, edits=edits)
+            candidate = migration.project(
+                child,
+                parent,
+                view,
+                candidate,
+                selected,
+                acquired,
+                all_fields=keys is AllKeysEnum.ALL,
+            )
             _validate_topology(tx.base, candidate)
-            for slot, value in edits.items():
+            for slot, value in candidate.edits.items():
                 if value is not _DELETED:
                     _validate_assignment(tx.base, slot, value, candidate)
             parent._tx = candidate
@@ -139,6 +176,6 @@ def _merge(child, keys, *, parent=None):
                 parent.rollback()
             raise
     finally:
-        if parent_reserved:
-            parent._unit.writer.release()
-        child._unit.writer.release()
+        for unit in reversed(acquired):
+            if unit is not parent._unit or parent_reserved:
+                unit.writer.release()
