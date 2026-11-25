@@ -663,6 +663,92 @@ def _captioned_record(handle, actual):
     return builder.build()
 
 
+@pytest.mark.parametrize("writer", ["frozen_root", "live_parent"])
+def test_overlay_detachment_reserves_only_the_live_ancestry(writer):
+    catalog, root, subject, _, _ = _world()
+    identity, settings = _settings(root)
+    _publish_note(root, subject)
+    root.start_transaction()
+    actual = _ordinary_task(root, parent=subject)
+    root.commit()
+    root_before = root.get_version()
+    cow = root.create_handle(HandleEnum.COW)
+    overlay = cow.create_handle(HandleEnum.OVERLAY)
+    before = overlay.get_version()
+    fixed = overlay.snapshot(committed=True)
+
+    overlay.start_transaction()
+    overlay.get_instance(actual).remove_keyed_property("extends", subject)
+    if writer == "live_parent":
+        cow.start_transaction()
+        cow.get_instance(identity).set_property("offset", number(1))
+        attempt = cow.transaction_info()
+        with pytest.raises(WriterBusy, match="writer_busy"):
+            overlay.commit()
+        assert cow.transaction_info() == attempt
+        assert not overlay.in_transaction() and overlay.get_version() == before
+        assert overlay.concept_is_a(actual, subject)
+        cow.rollback()
+        overlay.start_transaction()
+        overlay.get_instance(actual).remove_keyed_property("extends", subject)
+
+    root.start_transaction()
+    settings.set_property("offset", number(2))
+    attempt = root.transaction_info()
+    committed = overlay.commit()
+    after = overlay.get_version()
+    assert not overlay.in_transaction() and root.transaction_info() == attempt
+    assert root.get_version() == root_before
+    assert committed == before.layers[0].change_number + 1
+    assert after.layers[0].change_number == committed
+    assert after.layers[1:] == before.layers[1:]
+    assert not overlay.concept_is_a(actual, subject)
+
+    root.commit()
+    assert root.get_version().layers[0].change_number == (
+        root_before.layers[0].change_number + 1
+    )
+    assert settings.get_property("offset") == number(2)
+    assert overlay.get_version() == after
+    assert fixed.concept_is_a(actual, subject)
+    assert root.concept_is_a(actual, subject)
+
+    reopened = catalog.open(name="reference").get_handle("root")
+    reopened_cow = next(
+        child for child in reopened.iterator() if child.get_id() == cow.get_id()
+    )
+    reopened_overlay = next(
+        child for child in reopened_cow.iterator() if child.get_id() == overlay.get_id()
+    )
+    assert reopened_overlay.get_version() == after
+    assert not reopened_overlay.concept_is_a(actual, subject)
+    for view in (overlay, fixed, reopened_overlay):
+        assert view.get_instance(identity).get_property("offset") == number(0)
+
+
+def test_guarded_overlay_publication_uses_the_same_frozen_boundary():
+    _, root, subject, _, _ = _world()
+    identity, settings = _settings(root)
+    cow = root.create_handle(HandleEnum.COW)
+    overlay = cow.create_handle(HandleEnum.OVERLAY)
+    before = overlay.get_version()
+
+    root.start_transaction()
+    settings.set_property("offset", number(2))
+    attempt = root.transaction_info()
+    migration = _publish_note(overlay, subject)
+    assert root.transaction_info() == attempt
+    assert overlay.get_version().layers[1:] == before.layers[1:]
+    assert overlay.get_instance(subject).get_property(
+        "migration_head"
+    ) == metadata.reference(migration)
+    root.commit()
+    assert settings.get_property("offset") == number(2)
+    assert overlay.get_instance(identity).get_property("offset") == number(0)
+    with pytest.raises(NotThere, match="instance"):
+        root.get_instance(migration)
+
+
 @pytest.mark.parametrize("receiving", ["direct", "indirect", "overlay"])
 def test_ordinary_inheritance_refuses_unproven_migration_for_older_records(receiving):
     catalog, root, subject, _, _ = _world()

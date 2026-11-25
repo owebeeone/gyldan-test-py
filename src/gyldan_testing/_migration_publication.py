@@ -6,6 +6,7 @@ from dataclasses import dataclass, replace
 from gyldan_core import (
     ROOT_CONCEPT_ID,
     ROOT_PROPERTY_CONCEPT_ID,
+    HandleEnum,
     NotAcceptable,
     NotAllowed,
     NotThere,
@@ -139,15 +140,22 @@ def _check_runtime(prepared, assessment):
         raise NotAllowed("migration_runtime_mismatch")
 
 
-def _topology(handle, *, include_retained=True):
+def _capture_publication(handle, *, include_retained=True):
     try:
-        return _capture_topology(handle, include_retained=include_retained)[2]
+        return _capture_topology(handle, include_retained=include_retained)
     except NotAcceptable as error:
         raise _stale() from error
 
 
-def _unit_ids(topology):
-    return tuple(row[0] for row in topology)
+def _reservation_ids(base, topology):
+    # Frozen layers remain in the capture and topology evidence. Only live
+    # ancestors through the first COW unit can change this endpoint's view.
+    frozen = {unit.identity for unit, _ in base}
+    for unit, _ in base:
+        frozen.remove(unit.identity)
+        if unit.mode is HandleEnum.COW:
+            break
+    return tuple(row[0] for row in topology if row[0] not in frozen)
 
 
 @contextmanager
@@ -155,7 +163,10 @@ def _reserve(handle, *, transfer=True, include_retained=True):
     owner = handle._storage._session.owner
     while True:
         with owner.lock:
-            selected = _unit_ids(_topology(handle, include_retained=include_retained))
+            base, _, topology = _capture_publication(
+                handle, include_retained=include_retained
+            )
+            selected = _reservation_ids(base, topology)
             units = tuple(owner.units[identity] for identity in selected)
         reserved = []
         try:
@@ -166,9 +177,11 @@ def _reserve(handle, *, transfer=True, include_retained=True):
                     raise WriterBusy("writer_busy")
                 reserved.append(unit)
             with owner.lock:
-                topology = _topology(handle, include_retained=include_retained)
-            if _unit_ids(topology) != selected:
-                continue
+                base, _, topology = _capture_publication(
+                    handle, include_retained=include_retained
+                )
+                if _reservation_ids(base, topology) != selected:
+                    continue
             yield tuple(reserved), topology
             if transfer:
                 reserved.clear()  # Ownership moved to the successful caller attempt.
@@ -443,7 +456,8 @@ def verify(handle, tx):
     _check_runtime(seal.prepared, seal.assessment)
     owner = handle._storage._session.owner
     with owner.lock:
-        if _topology(handle) != seal.prepared._topology:
+        _, _, topology = _capture_publication(handle)
+        if topology != seal.prepared._topology:
             raise _stale()
     if any(
         tx.created.get(identity) != actual for identity, actual in seal.created.items()
