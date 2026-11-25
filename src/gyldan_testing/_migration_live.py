@@ -1,6 +1,7 @@
 """Conversion through a pinned reference-provider read capture."""
 
 from dataclasses import dataclass, replace
+from functools import partial
 
 from gyldan_core import (
     MigrationFailed,
@@ -25,7 +26,7 @@ from gyldan_core.migrations import (
 
 from . import _migration_metadata as metadata
 from ._migration_schema import _apply_detached, _graph, _same_binding
-from .migrations import _Binding, _Result, _runtime_identity, _Scan
+from .migrations import _Binding, _origin_slot, _Result, _runtime_identity, _Scan
 from .schema import _definitions, _entries, _get, _parents, _slot
 from .state import (
     _ABSENT,
@@ -69,12 +70,86 @@ def _at_or_before(left, right):
 
 
 def _schema_identity(view, actual, tx):
-    return (
-        _get(view, actual, "name", tx),
-        _get(view, actual, "python_name", tx),
-        _parents(view, actual, tx),
-        _definitions(view, actual, tx),
-    )
+    graph, pending = {}, [actual]
+    while pending:
+        concept = pending.pop()
+        if concept in graph:
+            continue
+        parents = _parents(view, concept, tx)
+        definitions = _definitions(view, concept, tx)
+        graph[concept] = (
+            _get(view, concept, "name", tx),
+            _get(view, concept, "python_name", tx),
+            parents,
+            definitions,
+        )
+        pending.extend(parents)
+        pending.extend(
+            target.value
+            for definition in definitions.values()
+            if (target := dict(definition.metadata).get("target_concept")) is not None
+            and target.value is not None
+        )
+    return graph
+
+
+def _observation_tx(tx):
+    # Equivalent internal projections are compared through their own accepted
+    # baseline. A later caller edit stays visible in the observation check.
+    if tx is None or not tx.materialized:
+        return tx
+    edits = dict(tx.edits)
+    for attached in tx.materialized.values():
+        for slot, effect in attached.materialized.writes.items():
+            value = _DELETED if effect.value is None else effect.value
+            if edits.get(slot, _ABSENT) == value:
+                edits.pop(slot, None)
+    return replace(tx, edits=edits)
+
+
+def _same_observations(view, before, after, result):
+    if before is after:
+        return True
+    before, after = _observation_tx(before), _observation_tx(after)
+    records, schemas, slots, keys = {}, {result.actual}, set(result.writes), set()
+    for row in result.reads:
+        if row.record not in records:
+            actual = _identity(view, row.record, before)
+            if actual != _identity(view, row.record, after):
+                return False
+            records[row.record] = actual
+        else:
+            actual = records[row.record]
+        if row.kind == "schema" and actual is not _ABSENT:
+            schemas.add(actual)
+        elif row.kind == "slot":
+            slots.add(_slot(row.record, row.property, row.key))
+        elif row.kind == "keys":
+            keys.add((row.record, row.property))
+
+    if any(
+        _schema_identity(view, actual, before) != _schema_identity(view, actual, after)
+        for actual in schemas
+    ):
+        return False
+
+    for record, name in keys:
+        old = {QueryKey(key) for key, _ in _entries(view, record, name, before)}
+        new = {QueryKey(key) for key, _ in _entries(view, record, name, after)}
+        if old != new:
+            return False
+        slots.update(_slot(record, name, key) for key in old)
+
+    def observed(slot, pending):
+        if pending is not None and slot in pending.edits:
+            value = pending.edits[slot]
+            origin = ["layer", view[0][0].identity]
+            value = None if value is _DELETED else value
+        else:
+            value, origin = _origin_slot(view, slot)
+        return encode_value(value), origin
+
+    return all(observed(slot, before) == observed(slot, after) for slot in slots)
 
 
 @dataclass(frozen=True)
@@ -112,6 +187,8 @@ class _Materialized:
     retained: tuple
     runtime: bytes | None
     mode: str = "converted"
+    captured: object = None
+    dependencies: frozenset = frozenset()
 
 
 @dataclass(frozen=True)
@@ -127,13 +204,8 @@ class _Prefix:
     physical: tuple
 
 
-def _resolve_binding(view, edge, owner_id=None):
-    layers = (
-        view
-        if owner_id is None
-        else (layer for layer in view if layer[0].identity == owner_id)
-    )
-    for unit, _ in layers:
+def _resolve_binding(view, edge, receivers=None):
+    for unit, _ in view if receivers is None else receivers:
         if result := metadata.binding(view, edge, unit.identity):
             return _Step(edge, *result)
     return _Step(edge, edge.source, edge.target)
@@ -213,49 +285,62 @@ def _path(view, actual):
     return complete[0]
 
 
-def _local_history(view, record, actual, steps, tx=None):
-    _, publication = view[0]
+def _had_local_input(view, layer, record, actual, step):
+    unit, current = layer[0]
+    binding = metadata.binding(view, step.edge, unit.identity)
+    if binding is not None:
+        source, target = binding
+        coordinate = source.anchor.layers[0]
+        publication = unit.envelope.history.get(coordinate.change_number)
+        if (
+            coordinate.handle_uuid != unit.identity
+            or publication is None
+            or not _at_or_before(source.anchor, _version(layer))
+        ):
+            raise NotAcceptable("migration_dependency_missing")
+    elif _at_or_before(step.edge.target.anchor, _version(unit.initial_parent)):
+        return False
+    else:
+        source, target = step.edge.source, step.edge.target
+        publication = current
     names = {
         prop.name
-        for step in steps
         for captured, selected in (
-            (step.source, step.edge.proposal.input_definitions),
-            (step.target, step.edge.proposal.output_definitions),
+            (source, step.edge.proposal.input_definitions),
+            (target, step.edge.proposal.output_definitions),
         )
         if (descriptor := _graph_binding(captured, actual)) is not None
         for prop in descriptor.properties
         if not selected or prop.identity in selected
     }
-    return (
-        record in publication.created
-        or any(
-            slot.record_id == record and slot.property_name in names
-            for slot in publication.slots
-        )
-        or tx is not None
-        and (
-            record in tx.created
-            or any(
-                slot.record_id == record and slot.property_name in names
-                for slot in tx.edits
-            )
-        )
+    local = record in publication.created or any(
+        slot.record_id == record and slot.property_name in names
+        for slot in publication.slots
     )
+    if local and binding is None:
+        raise NotAcceptable("migration_dependency_missing")
+    return local
 
 
-def _already_current(view, tx, record, actual, steps, step):
-    for index, (unit, _) in enumerate(view):
+def _already_current(view, tx, record, actual, steps):
+    step = steps[-1]
+    applied_here = tx
+    for index in range(len(view)):
         layer = view[index:]
-        local = tx if index == 0 else None
-        binding = _resolve_binding(view, step.edge, unit.identity)
-        applied = metadata.receipt(layer, record, binding.target.id, local)
+        binding = _resolve_binding(view, step.edge, layer)
+        applied = metadata.receipt(layer, record, binding.target.id, applied_here)
         if applied is not None:
             _, kind, path = applied
             if kind == "converted" and path[-1] != step.edge.identity:
                 raise NotAcceptable("invalid_migration")
             return True
-        if _local_history(layer, record, actual, steps, local):
+        # Only local data present in the approved source capture can block
+        # an inherited receipt. An ordinary target edit stays in its epoch.
+        if len(layer) > 1 and any(
+            _had_local_input(view, layer, record, actual, prior) for prior in steps
+        ):
             return False
+        applied_here = None
     return False
 
 
@@ -264,7 +349,7 @@ def _suffixed(view, tx, record, actual, path):
         (
             index
             for index in reversed(range(len(path)))
-            if _already_current(view, tx, record, actual, path, path[index])
+            if _already_current(view, tx, record, actual, path[: index + 1])
         ),
         -1,
     )
@@ -469,16 +554,22 @@ class ReadCapture:
             if scripts and self.runner is None:
                 raise NotAllowed("migration_runner_unavailable")
             if self.attempt is None:
-                if explicit:
-                    raise NotAllowed("no_transaction")
-                with migration_callback():
-                    for expected in dict.fromkeys(
-                        script.runtime_manifest for script in scripts
-                    ):
-                        _runtime_identity(self.runner, expected)
-                self.handle._begin_migration(self.view)
-                self.attempt = self.handle._tx.identity
-                implicit = True
+                opened = self.handle._tx
+                if opened is not None:
+                    if _version(opened.base) != self.version:
+                        raise NotAllowed("migration_capture_changed")
+                    self.attempt = opened.identity
+                else:
+                    if explicit:
+                        raise NotAllowed("no_transaction")
+                    with migration_callback():
+                        for expected in dict.fromkeys(
+                            script.runtime_manifest for script in scripts
+                        ):
+                            _runtime_identity(self.runner, expected)
+                    self.handle._begin_migration(self.view)
+                    self.attempt = self.handle._tx.identity
+                    implicit = True
             elif self.handle._tx is None or self.handle._tx.identity != self.attempt:
                 raise NotAllowed("migration_context_ended")
         self._batch = {}
@@ -522,6 +613,7 @@ class ReadCapture:
                 saved = applied.materialized
                 if saved.path != tuple(step.edge.identity for step in path):
                     raise NotAllowed("migration_capture_changed")
+                self._check_accepted(saved)
                 self._batch[record] = saved
                 return saved
         result = self._run(record, actual, path)
@@ -539,12 +631,13 @@ class ReadCapture:
             raise NotAcceptable("migration_dependency_missing")
         return self.view[:offset] + source
 
-    def _run(self, record, actual, path, *, partial=False):
+    def _run(self, record, actual, path, *, prefix_only=False):
         source = self._receiving_source(path[0].source.anchor)
         source_version = _version(source)
         if _identity(source, record) != actual:
             raise NotAcceptable("migration_dependency_missing")
         effects, evidence, retained = {}, [], []
+        dependencies = set()
         runtime = None
         for index, step in enumerate(path):
             selector = record, step.edge.identity
@@ -555,6 +648,7 @@ class ReadCapture:
                     raise NotAcceptable("migration_conflict")
                 effects = dict(memo.writes)
                 evidence, retained = list(memo.reads), list(memo.retained)
+                dependencies = set(memo.dependencies)
                 runtime = memo.runtime
                 continue
             if selector in self._active:
@@ -592,14 +686,13 @@ class ReadCapture:
                 transaction=self.attempt if self.mode is MigrationMode.LIVE else None,
                 evidence_version=self.version,
                 origins={slot: effect.step for slot, effect in effects.items()},
-                resolve_target=self._target_reference,
+                resolve_target=partial(self._reference_at, dependencies=dependencies),
                 resolve_source=(
-                    (
-                        lambda identity, concept, invocation, prior=path[index - 1].edge.identity: (
-                            self._reference_at(
-                                identity, concept, invocation, prior, source=True
-                            )
-                        )
+                    partial(
+                        self._reference_at,
+                        epoch=path[index - 1].edge.identity,
+                        dependencies=dependencies,
+                        source=True,
                     )
                     if index
                     else None
@@ -678,12 +771,14 @@ class ReadCapture:
                 tuple(evidence),
                 tuple(retained),
                 runtime,
+                captured=self.tx,
+                dependencies=frozenset(dependencies),
             )
             self._prefixes[selector] = _Prefix(
                 memo, _frozen(converted.values), material
             )
         result = self._prefixes[record, path[-1].edge.identity].conversion
-        if partial:
+        if prefix_only:
             return result
         final = _graph_binding(path[-1].target, actual)
         visible = _definitions(self.view, actual, self.tx)
@@ -704,10 +799,11 @@ class ReadCapture:
             ):
                 raise SchemaChanged("schema_changed")
 
-    def _target_reference(self, identity, actual, scan):
-        return self._reference_at(identity, actual, scan, scan.prepared._migration)
-
-    def _reference_at(self, identity, actual, scan, epoch, *, source=False):
+    def _reference_at(
+        self, identity, actual, scan, *, dependencies, epoch=None, source=False
+    ):
+        if epoch is None:
+            epoch = scan.prepared._migration
         available = self._path_for(actual)
         schema = scan.binding.source_schema if source else scan.binding.target_schema
         limit = next(
@@ -733,6 +829,7 @@ class ReadCapture:
         if path:
             full = _suffixed(self.view, self.tx, identity, actual, available)
             if full:
+                dependencies.add((identity, full[-1].target.id))
                 self._dependencies[identity] = actual, full
             if path == full:
                 converted = self._evaluate(identity, actual, path)
@@ -743,9 +840,13 @@ class ReadCapture:
             else:
                 converted = None
         else:
+            if available and self.tx is not None:
+                key = identity, available[-1].target.id
+                if key in self.tx.materialized:
+                    dependencies.add(key)
             converted = None
         if path and converted is None:
-            result = self._run(identity, actual, path, partial=True)
+            result = self._run(identity, actual, path, prefix_only=True)
             prefix = self._prefixes[identity, path[-1].edge.identity]
             return _Result(
                 prefix.values,
@@ -783,46 +884,33 @@ class ReadCapture:
         current = self.handle._writing()
         if current.identity != self.attempt:
             raise NotAllowed("migration_context_ended")
-        baseline = {} if self.tx is None else self.tx.edits
         batch = [
             result
             for result in self._batch.values()
             if (result.record, result.target.id) not in current.materialized
         ]
         for result in batch:
-            if _schema_identity(self.view, result.actual, self.tx) != _schema_identity(
-                self.view, result.actual, current
-            ):
+            if not _same_observations(self.view, self.tx, current, result):
                 raise NotAllowed("migration_capture_changed")
-            for row in result.reads:
-                if row.kind not in ("schema", "existence"):
-                    continue
-                before = _identity(self.view, row.record, self.tx)
-                after = _identity(self.view, row.record, current)
-                if (
-                    before != after
-                    or row.kind == "schema"
-                    and before is not _ABSENT
-                    and (
-                        _schema_identity(self.view, before, self.tx)
-                        != _schema_identity(self.view, after, current)
-                    )
-                ):
-                    raise NotAllowed("migration_capture_changed")
-            for slot in baseline.keys() | current.edits.keys():
-                if baseline.get(slot, _ABSENT) == current.edits.get(slot, _ABSENT):
-                    continue
-                if slot in result.writes or any(
-                    row.record == slot.record_id
-                    and row.property == slot.property_name
-                    and (
-                        row.kind == "keys"
-                        or row.key == QueryKey(slot.property_instance_id)
-                    )
-                    for row in result.reads
-                ):
-                    raise NotAllowed("migration_capture_changed")
         if not batch:
             return False
         self.handle._tx = _receipt_batch(self.handle, current, batch)
         return True
+
+    def _check_accepted(self, result):
+        accepted = self.handle._tx.materialized
+        captured = {} if self.tx is None else self.tx.materialized
+        pending, checked = [result], set()
+        while pending:
+            item = pending.pop()
+            key = item.record, item.target.id
+            if key in checked or key in captured:
+                continue
+            checked.add(key)
+            if not _same_observations(self.view, item.captured, self.tx, item):
+                raise NotAllowed("migration_capture_changed")
+            pending.extend(
+                accepted[key].materialized
+                for key in item.dependencies
+                if key in accepted
+            )

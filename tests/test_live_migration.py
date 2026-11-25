@@ -23,7 +23,16 @@ from gyldan_core import (
 from gyldan_core import (
     Test as Predicate,
 )
-from gyldan_core.graph import Rule, Scan, Selection, advance, evaluate, evaluate_tracked
+from gyldan_core.graph import (
+    Ids,
+    Rule,
+    Scan,
+    Selection,
+    Where,
+    advance,
+    evaluate,
+    evaluate_tracked,
+)
 from gyldan_core.migrations import (
     MigrationMode,
     MigrationProposal,
@@ -71,14 +80,15 @@ def number(value):
     return V(value, T.NUMBER)
 
 
-def _world():
+def _world(*, install=True):
     catalog = MemoryCatalog()
     storage = catalog.create("reference")
     root = storage.get_handle("root")
     runner = Runner()
     root.set_migration_runner(runner)
     root.start_transaction()
-    root.install_migrations()
+    if install:
+        root.install_migrations()
     subject = root.get_concept("concept").get_concept_builder("Run").build()
     schema = root.get_instance(subject)
     schema.define_property("seconds", T.NUMBER, False)
@@ -379,8 +389,10 @@ def test_overlay_persists_equal_output_and_keeps_untouched_inheritance():
     overlay.get_instance(record).set_property("seconds", number(131))
     overlay.commit()
     seen = number(2)
+    inputs = []
 
     def fixed_result(old, new):
+        inputs.append(old.get("seconds"))
         new.set("minutes", seen)
 
     runner.converters["Change"] = fixed_result
@@ -391,6 +403,7 @@ def test_overlay_persists_equal_output_and_keeps_untouched_inheritance():
     root.commit()
     assert overlay.get_instance(record).get_property("minutes") == number(2)
     assert runner.calls[-1].handle == overlay.get_version().layers[0].handle_uuid
+    assert inputs[-2:] == [number(125), number(131)]
     overlay.commit()
     assert retained.get_instance(record).get_property("seconds") == number(125)
     root.start_transaction()
@@ -411,6 +424,69 @@ def test_overlay_persists_equal_output_and_keeps_untouched_inheritance():
     root.get_instance(record).remove_property("minutes")
     root.commit()
     assert child.get_instance(record).get_property("minutes") == number(2)
+
+
+@pytest.mark.parametrize("remove", [False, True])
+@pytest.mark.parametrize("existing_overlay", [False, True])
+def test_overlay_target_epoch_mutation_stays_current_across_reopen(
+    remove, existing_overlay
+):
+    catalog, root, subject, records, runner = _world()
+    overlay = root.create_handle(HandleEnum.OVERLAY) if existing_overlay else None
+    runner.converters["Split"] = _split
+    _publish_fixture(
+        root,
+        _proposal(
+            root, subject, "split", add=("minutes", "remainder"), drop=("seconds",)
+        ),
+    )
+    for record in records:
+        root.get_instance(record).get_property("minutes")
+    root.commit()
+    first = records[0]
+    if overlay is None:
+        overlay = root.create_handle(HandleEnum.OVERLAY)
+    item = overlay.get_instance(first)
+    assert item.get_property("minutes") == number(2)
+    attempts = dict(root._storage._session.owner.attempts)
+    calls = len(runner.calls)
+    overlay.start_transaction()
+    if remove:
+        item.remove_property("minutes")
+    else:
+        item.set_property("minutes", number(99))
+    expected = None if remove else number(99)
+    assert item.get_property_or("minutes") == expected
+    overlay.commit()
+    assert len(root._storage._session.owner.attempts) == len(attempts) + 1
+    local_version = overlay.get_version()
+
+    def read_and_query(child):
+        assert child.get_instance(first).get_property_or("minutes") == expected
+        found = child.find(subject, Condition.leaf("minutes", Predicate.exists()))
+        assert {row.get_instance_id() for row in found} == set(
+            records if not remove else records[1:]
+        )
+        assert child.transaction_info() is None and len(runner.calls) == calls
+
+    read_and_query(overlay)
+    root.start_transaction()
+    parent = root.get_instance(first)
+    parent.set_property("minutes", number(40))
+    parent.set_property("title", metadata.text("later"))
+    root.commit()
+    root_again = catalog.open(name="reference").get_handle("root")
+    child = next(
+        handle
+        for handle in root_again.iterator()
+        if handle.get_id() == overlay.get_id()
+    )
+    read_and_query(child)
+    assert child.get_instance(first).get_property("title") == metadata.text("later")
+    assert (
+        child.at(local_version).get_instance(first).get_property_or("minutes")
+        == expected
+    )
 
 
 def test_query_captures_conversion_and_does_not_overwrite_a_later_edit():
@@ -443,8 +519,66 @@ def test_query_captures_conversion_and_does_not_overwrite_a_later_edit():
     assert not root.in_transaction()
 
 
-def test_lens_advance_sees_schema_only_change_and_live_projection_stages_matches():
+def _settings(handle):
+    handle.start_transaction()
+    concept = handle.get_concept("concept").get_concept_builder("Settings").build()
+    schema = handle.get_instance(concept)
+    schema.define_property("offset", T.NUMBER, False)
+    schema.define_property("notes", T.STRING, False)
+    identity = schema.create_instance()
+    settings = handle.get_instance(identity)
+    settings.set_property("offset", number(0))
+    handle.commit()
+    return identity, settings
+
+
+@pytest.mark.parametrize("transitive", [False, True])
+@pytest.mark.parametrize("changed_input", [False, True])
+def test_cursor_compares_accepted_reference_observations(transitive, changed_input):
     _, root, subject, records, runner = _world()
+    first, second = records
+    identity, settings = _settings(root)
+
+    def convert(old, new):
+        if transitive and old.uuid == first:
+            value = new.reference(second).get("minutes")
+        else:
+            value = new.reference(identity).get("offset")
+        new.set("minutes", value)
+
+    runner.converters["Change"] = convert
+    _publish_fixture(root, _proposal(root, subject, "change", add=("minutes",)))
+    root.start_transaction()
+    expected = number(9 if changed_input else 0)
+    cursor = iter(
+        root.find(subject, Condition.leaf("minutes", Predicate.one_of((expected,))))
+    )
+    if changed_input:
+        settings.set_property("offset", expected)
+    else:
+        settings.set_property("notes", metadata.text("unobserved"))
+    item = root.get_instance(first)
+    assert item.get_property("minutes") == expected
+    accepted = root._tx.materialized
+    before = root.transaction_info()
+    calls = len(runner.calls)
+    if changed_input:
+        with pytest.raises(NotAllowed, match="migration_capture_changed"):
+            next(cursor)
+    else:
+        assert next(cursor).get_instance_id() == first
+    assert root.transaction_info() == before and root._tx.materialized is accepted
+    assert item.get_property("minutes") == expected and len(runner.calls) == calls
+    root.rollback()
+
+
+@pytest.mark.parametrize("install", [False, True])
+@pytest.mark.parametrize("reference", [False, True])
+def test_lens_advance_sees_schema_only_change_and_live_projection_stages_matches(
+    install,
+    reference,
+):
+    _, root, subject, records, runner = _world(install=install)
     first, second = records
     selection = Selection(
         (
@@ -454,8 +588,15 @@ def test_lens_advance_sees_schema_only_change_and_live_projection_stages_matches
             ),
         )
     )
-    tracked = evaluate_tracked(root, selection)
+    tracked = evaluate_tracked(root, selection, reference=reference)
+    original = tracked
     assert not tracked.result.records and not root.in_transaction()
+    if not install:
+        root.start_transaction()
+        root.install_migrations()
+        root.commit()
+        tracked = advance(root, tracked).tracked
+        assert not tracked.result.records
     runner.converters["Split"] = _split
     _publish_fixture(
         root,
@@ -464,8 +605,12 @@ def test_lens_advance_sees_schema_only_change_and_live_projection_stages_matches
         ),
     )
     advanced = advance(root, tracked)
+    assert advanced.work is None
     assert set(advanced.delta.added) == {first}
     assert advanced.tracked.result.records[first].values["minutes"] == number(2)
+    assert evaluate(root.at(root.get_version()), selection) == advanced.tracked.result
+    if not install:
+        assert advance(root, original).tracked.result == advanced.tracked.result
     assert all(call.mode is MigrationMode.HISTORICAL for call in runner.calls)
     assert not root.in_transaction()
     live = evaluate(root, selection)
@@ -475,6 +620,36 @@ def test_lens_advance_sees_schema_only_change_and_live_projection_stages_matches
     assert {call.record for call in live_calls} == {first, second}
     assert len({call.transaction for call in live_calls}) == 1
     root.rollback()
+
+
+@pytest.mark.parametrize("scope", ["base_scan", "derived_scan", "record_read"])
+def test_tracked_head_follows_actual_concept_ancestry(scope):
+    _, root, subject, _, runner = _world()
+    root.start_transaction()
+    schema = root.get_concept("concept").get_concept_builder("DerivedRun")
+    schema.set_keyed_property("extends", subject, metadata.reference(subject))
+    derived = schema.build()
+    record = root.get_instance(derived).get_concept_builder("")
+    record.set_property("seconds", number(180))
+    identity = record.build()
+    root.commit()
+    match = Condition.leaf("minutes", Predicate.one_of((number(3),)))
+    if scope == "record_read":
+        rule = Where(Ids((identity,)), match)
+    else:
+        rule = Scan("Run" if scope == "base_scan" else "DerivedRun", match)
+    selection = Selection((Rule("matching", rule),))
+    tracked = evaluate_tracked(root, selection, reference=True)
+    assert not tracked.result.records
+    runner.converters["Change"] = lambda old, new: new.set(
+        "minutes", number(old.get("seconds").value // 60)
+    )
+    publisher = derived if scope == "base_scan" else subject
+    _publish_fixture(root, _proposal(root, publisher, "change", add=("minutes",)))
+    moved = advance(root, tracked)
+    assert moved.affected and set(moved.delta.added) == {identity}
+    assert moved.tracked.result == evaluate(root.at(root.get_version()), selection)
+    assert not root.in_transaction()
 
 
 def test_stale_idle_cursor_cannot_open_a_writer_at_a_later_overlay_capture():
@@ -495,6 +670,72 @@ def test_stale_idle_cursor_cannot_open_a_writer_at_a_later_overlay_capture():
     with pytest.raises(NotAllowed, match="migration_capture_changed"):
         next(iter(cursor))
     assert not overlay.in_transaction()
+
+
+@pytest.mark.parametrize("unrelated_edit", [False, True])
+def test_idle_cursor_binds_an_explicit_attempt_at_its_base(unrelated_edit):
+    _, root, subject, records, runner = _world()
+    _, settings = _settings(root)
+    runner.converters["Split"] = _split
+    _publish_fixture(
+        root,
+        _proposal(
+            root, subject, "split", add=("minutes", "remainder"), drop=("seconds",)
+        ),
+    )
+    rows = iter(root.instances_of(subject))
+    root.start_transaction()
+    if unrelated_edit:
+        settings.set_property("notes", metadata.text("preserved"))
+    attempt = root.transaction_info()
+    assert next(rows).get_instance_id() == records[0]
+    assert root.transaction_info() == attempt
+    assert runner.calls[-1].transaction == attempt.attempt
+    root.rollback()
+    root.start_transaction()
+    replacement = root.transaction_info()
+    with pytest.raises(NotAllowed, match="migration_context_ended"):
+        next(rows)
+    assert root.transaction_info() == replacement and not root._tx.materialized
+    root.rollback()
+
+
+def test_idle_cursor_refuses_an_explicit_attempt_at_a_newer_base():
+    _, root, subject, _, runner = _world()
+    _, settings = _settings(root)
+    runner.converters["Change"] = lambda old, new: new.set("minutes", number(1))
+    _publish_fixture(root, _proposal(root, subject, "change", add=("minutes",)))
+    rows = iter(root.instances_of(subject))
+    root.start_transaction()
+    settings.set_property("notes", metadata.text("moves base"))
+    root.commit()
+    root.start_transaction()
+    attempt = root.transaction_info()
+    with pytest.raises(NotAllowed, match="migration_capture_changed"):
+        next(rows)
+    assert root.transaction_info() == attempt and not runner.calls
+    root.rollback()
+
+
+def test_idle_cursor_refuses_conflicting_edits_in_a_same_base_attempt():
+    _, root, subject, _, runner = _world()
+    identity, settings = _settings(root)
+
+    def convert(old, new):
+        new.set("minutes", new.reference(identity).get("offset"))
+
+    runner.converters["Change"] = convert
+    _publish_fixture(root, _proposal(root, subject, "change", add=("minutes",)))
+    rows = iter(root.instances_of(subject))
+    root.start_transaction()
+    settings.set_property("offset", number(7))
+    attempt = root.transaction_info()
+    with pytest.raises(NotAllowed, match="migration_capture_changed"):
+        next(rows)
+    assert root.transaction_info() == attempt and not root._tx.materialized
+    assert settings.get_property("offset") == number(7)
+    assert [call.transaction for call in runner.calls] == [attempt.attempt]
+    root.rollback()
 
 
 def test_records_created_after_transition_get_a_current_epoch_receipt():
@@ -606,21 +847,23 @@ def test_reference_reads_exact_detached_prefix_and_finish_as_one_batch():
     root.commit()
 
 
-def test_overlay_born_after_publication_derives_the_record_source():
+@pytest.mark.parametrize("nested", [False, True])
+def test_overlay_born_after_publication_derives_the_record_source(nested):
     _, root, subject, records, runner = _world()
     record = records[0]
     runner.converters["Split"] = _split
+    parent = root.create_handle(HandleEnum.OVERLAY) if nested else root
     _publish_fixture(
         root,
         _proposal(
             root, subject, "split", add=("minutes", "remainder"), drop=("seconds",)
         ),
     )
-    child = root.create_handle(HandleEnum.OVERLAY)
+    child = parent.create_handle(HandleEnum.OVERLAY)
     before = child.get_version()
     assert child.get_instance(record).get_property("minutes") == number(2)
     assert runner.calls[-1].source_capture.version.layers[0] == before.layers[0]
-    assert not root.in_transaction()
+    assert not root.in_transaction() and not parent.in_transaction()
     child.commit()
     baseline = len(runner.calls)
     assert child.get_instance(record).get_property("remainder") == number(5)
