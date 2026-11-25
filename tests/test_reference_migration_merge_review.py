@@ -374,3 +374,244 @@ def test_review_merge_all_routes_old_output_binding_without_redoing_child_conver
         "captured input"
     )
     assert child.get_version().layers[0] == child_own
+
+
+@pytest.mark.parametrize("class_first", [False, True])
+@pytest.mark.parametrize("chain", [False, True])
+def test_review_merge_uses_prospective_derived_class_with_committed_receiving_head(
+    class_first, chain
+):
+    catalog, root, subject, _, runner = _world()
+    runner.converters["Split"] = _split
+    head = _publish_merge_split(root, subject)
+    if chain:
+
+        def combine(old, new):
+            new.set(
+                "total",
+                number(old.get("minutes").value * 60 + old.get("remainder").value),
+            )
+
+        runner.converters["Combine"] = combine
+        _publish(
+            root,
+            subject,
+            _proposal(root, subject, "combine", add=("total",), depends_on=(head,)),
+            ("minutes", "remainder"),
+            ("total",),
+        )
+        head = root.get_instance(subject).get_property("migration_head").value
+    target = root.get_instance(head).get_property("target_schema").value
+    child = root.create_handle(HandleEnum.COW)
+    child.start_transaction()
+    derived = _ordinary_task(child, parent=subject)
+    builder = child.get_instance(derived).get_concept_builder("")
+    builder.set_property("minutes", number(7))
+    builder.set_property("remainder", number(2))
+    builder.set_property("title", metadata.text("new derived record"))
+    if chain:
+        builder.set_property("total", number(422))
+    record = builder.build()
+    child.commit()
+    child_before, before = child.get_version(), root.get_version()
+    selector = f"{record}/{target}"
+    child_receipt = child.get_keyed_property("migration_applied", selector)
+    calls = len(runner.calls)
+
+    if class_first:
+        assert (
+            child.merge_to_parent({PropertyKey(derived, "name", None)})
+            == before.layers[0].change_number + 1
+        )
+        with pytest.raises(NotThere, match="instance"):
+            root.get_instance(record)
+    assert child.merge() == before.layers[0].change_number + 1 + class_first
+
+    assert child.get_version() == child_before
+    assert child.get_keyed_property("migration_applied", selector) == child_receipt
+    recovered = catalog.open(name="reference").get_handle("root")
+    for receiver in (root, recovered):
+        item = receiver.get_instance(record)
+        assert item.get_instance_id() == record and item.get_concept_id() == derived
+        assert receiver.concept_is_a(derived, subject)
+        assert (
+            receiver.get_instance(subject).get_property("migration_head").value == head
+        )
+        assert item.get_property("minutes") == number(7)
+        assert item.get_property("remainder") == number(2)
+        if chain:
+            assert item.get_property("total") == number(422)
+        pointer = receiver.get_keyed_property("migration_applied", selector)
+        assert pointer != child_receipt
+        assert receiver.get_instance(pointer.value).get_property(
+            "kind"
+        ) == metadata.text("created")
+        assert not receiver.in_transaction()
+    assert len(runner.calls) == calls
+
+
+def test_review_merge_refuses_new_class_with_record_before_receiving_migration():
+    _, root, subject, _, runner = _world()
+    child = root.create_handle(HandleEnum.COW)
+    child.start_transaction()
+    derived = _ordinary_task(child, parent=subject)
+    builder = child.get_instance(derived).get_concept_builder("")
+    builder.set_property("seconds", number(421))
+    record = builder.build()
+    child.commit()
+    runner.converters["Split"] = _split
+    head = _publish_merge_split(root, subject)
+    child_before, before = child.get_version(), root.get_version()
+    calls = len(runner.calls)
+
+    with pytest.raises(NotAcceptable, match="migration_dependency_missing"):
+        child.merge()
+    for identity in (derived, record):
+        with pytest.raises(NotThere, match="instance"):
+            root.get_instance(identity)
+    assert root.get_version() == before and child.get_version() == child_before
+    assert root.get_instance(subject).get_property("migration_head").value == head
+    assert child.get_instance(record).get_property("seconds") == number(421)
+    assert len(runner.calls) == calls and not root.in_transaction()
+
+
+def test_review_merge_new_class_keeps_compatible_values_after_receiving_default_tail():
+    catalog, root, subject, _, runner = _world()
+    runner.converters["Split"] = _split
+    first = _publish_merge_split(root, subject)
+    child = root.create_handle(HandleEnum.COW)
+    child.start_transaction()
+    derived = _ordinary_task(child, parent=subject)
+    builder = child.get_instance(derived).get_concept_builder("")
+    builder.set_property("minutes", number(7))
+    builder.set_property("remainder", number(2))
+    record = builder.build()
+    child.commit()
+    child_before = child.get_version()
+
+    proposed = _proposal(root, subject, "tail", add=("band",), depends_on=(first,))
+    graph = proposed.target_graph[0]
+    definitions = tuple(
+        replace(prop, required=False, default=number(9))
+        if prop.name == "band"
+        else prop
+        for prop in graph.properties
+    )
+    tail = replace(
+        proposed, script=None, target_graph=(replace(graph, properties=definitions),)
+    )
+    target = _publish(root, subject, tail, (), ())
+    before = root.get_version()
+    calls = len(runner.calls)
+    assert child.merge() == before.layers[0].change_number + 1
+    assert child.get_version() == child_before
+    assert "band" not in child.get_instance(derived).get_property_definitions()
+    recovered = catalog.open(name="reference").get_handle("root")
+    assert recovered.get_instance(derived).get_property_definitions()[
+        "band"
+    ].get_property("default") == number(9)
+    item = recovered.get_instance(record)
+    assert item.get_concept_id() == derived and item.get_property("minutes") == number(
+        7
+    )
+    assert item.get_property("remainder") == number(2)
+    pointer = recovered.get_keyed_property(
+        "migration_applied", f"{record}/{target}"
+    ).value
+    assert recovered.get_instance(pointer).get_property("kind") == metadata.text(
+        "created"
+    )
+    assert not recovered.in_transaction() and len(runner.calls) == calls
+
+
+@pytest.mark.parametrize("all_fields", [False, True])
+@pytest.mark.parametrize("survivor", [False, True])
+def test_review_strict_map_last_key_removal_authorizes_exact_selection(
+    all_fields, survivor
+):
+    catalog, root, subject, (record, second), runner = _world()
+    root.start_transaction()
+    field = root.get_instance(subject).define_property("parts", T.NUMBER, False)
+    root.get_instance(field).set_property("shape", metadata.text("map"))
+    for identity in (record, second):
+        root.get_instance(identity).set_keyed_property("parts", "only", number(50))
+    if survivor:
+        root.get_instance(record).set_keyed_property("parts", "kept", number(30))
+    root.commit()
+    child = root.create_handle(HandleEnum.COW)
+    child.start_transaction()
+    child.get_instance(record).remove_keyed_property("parts", "only")
+    child.commit()
+
+    def flatten(old, new):
+        new.set(
+            "total",
+            number(sum(old.get("parts", key).value for key in old.keys("parts"))),
+        )
+
+    runner.converters["Flatten"] = flatten
+    proposal = _proposal(root, subject, "flatten", add=("total",), drop=("parts",))
+    target = _publish(root, subject, proposal, ("parts",), ("total",))
+    before = root.get_version()
+    selected = {PropertyKey(record, "parts", "only")}
+    if survivor:
+        with pytest.raises(NotAcceptable, match="migration_dependency_missing"):
+            if all_fields:
+                child.merge()
+            else:
+                child.merge_to_parent(selected)
+        assert root.get_version() == before and not root.in_transaction()
+        if all_fields:
+            child.start_transaction()
+            child.get_instance(record).set_keyed_property("parts", "kept", number(31))
+            child.commit()
+        else:
+            selected.add(PropertyKey(record, "parts", "kept"))
+    elif not all_fields:
+        with pytest.raises(NotAcceptable, match="migration_dependency_missing"):
+            child.merge_to_parent({PropertyKey(record, "parts", "never stored")})
+        assert root.get_version() == before
+    child_before = child.get_version()
+    change = child.merge() if all_fields else child.merge_to_parent(selected)
+    assert change == before.layers[0].change_number + 1
+    assert child.get_version() == child_before and not child.in_transaction()
+    expected = number(31 if survivor and all_fields else 30 if survivor else 0)
+    selector = f"{record}/{target}"
+    pointer = root.get_keyed_property("migration_applied", selector)
+    recovered = catalog.open(name="reference").get_handle("root")
+    assert recovered.get_keyed_property("migration_applied", selector) == pointer
+    assert recovered.get_instance(pointer.value).get_property("kind") == metadata.text(
+        "converted"
+    )
+    assert recovered.get_instance(record).get_property("total") == expected
+    assert not recovered.in_transaction() and not root.in_transaction()
+
+
+def test_review_mixed_last_key_removal_still_requires_scalar_selection():
+    _, root, subject, (record, _), runner = _world()
+    root.start_transaction()
+    root.get_instance(subject).define_property("parts", T.NUMBER, False)
+    root.get_instance(record).set_keyed_property("parts", "only", number(50))
+    root.commit()
+    child = root.create_handle(HandleEnum.COW)
+    child.start_transaction()
+    child.get_instance(record).remove_keyed_property("parts", "only")
+    child.commit()
+
+    def flatten(old, new):
+        new.set(
+            "total",
+            number(sum(old.get("parts", key).value for key in old.keys("parts"))),
+        )
+
+    runner.converters["Flatten"] = flatten
+    proposal = _proposal(root, subject, "flatten", add=("total",), drop=("parts",))
+    _publish(root, subject, proposal, ("parts",), ("total",))
+    before = root.get_version()
+    selection = {PropertyKey(record, "parts", "only")}
+    with pytest.raises(NotAcceptable, match="migration_dependency_missing"):
+        child.merge_to_parent(selection)
+    assert root.get_version() == before
+    selection.add(PropertyKey(record, "parts", None))
+    assert child.merge_to_parent(selection) == before.layers[0].change_number + 1
+    assert root.get_instance(record).get_property("total") == number(0)

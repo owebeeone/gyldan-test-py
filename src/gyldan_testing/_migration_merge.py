@@ -149,15 +149,37 @@ def _compatible_source(source, snapshot, record, actual):
     )
 
 
+def _selected_key_tombstone(source, record, definition, selected):
+    for slot in selected:
+        if (
+            slot.record_id != record
+            or slot.property_name != definition.name
+            or slot.property_instance_id is None
+        ):
+            continue
+        value, origin = _origin_slot(source, slot)
+        if value is not None or origin is None:
+            continue
+        try:
+            _slot_shape(definition, QueryKey(slot.property_instance_id))
+        except NotAcceptable as error:
+            if error.reason == "wrong_key_kind":
+                continue
+            raise
+        return True
+    return False
+
+
 def _selected_definitions(source, record, definitions, selected):
     allowed = set()
     for name, definition in definitions.items():
         scalar = _slot(record, name)
         keys = {_slot(record, name, key) for key, _ in _entries(source, record, name)}
         has_scalar = _field(definition, "shape") not in ("list", "map")
-        if keys:
+        if keys or _selected_key_tombstone(source, record, definition, selected):
             applicable = has_scalar and (
-                _origin_slot(source, scalar)[1] is not None
+                not keys
+                or _origin_slot(source, scalar)[1] is not None
                 or definition.default is not None
                 or definition.required
             )
@@ -273,6 +295,24 @@ def _owned_input_route(
     return source, to_path[len(from_path) - len(pending) :], definitions
 
 
+def _receiving_path(capture, actual):
+    if _identity(capture.authority, actual) == metadata.C:
+        return capture._path_for(actual)
+    heads = metadata.heads(capture.view, actual, capture.tx)
+    if not heads:
+        return ()
+    if len(heads) != 1:
+        raise NotAcceptable("migration_conflict")
+    head = heads[0]
+    if _identity(capture.authority, head) != metadata.MIGRATION:
+        raise NotAcceptable("migration_dependency_missing")
+    transition = metadata.transition(capture.authority, head)
+    path = capture._path_for(transition.subject)
+    if not path or path[-1].edge.identity != head:
+        raise NotAcceptable("migration_dependency_missing")
+    return path
+
+
 def _project_record(
     source, record, actual, slots, selected, child_capture, detached, *, all_fields
 ):
@@ -280,7 +320,14 @@ def _project_record(
     before = _definitions(source, actual)
     after = _definitions(target, actual, candidate)
     writes, incompatible = {}, set()
-    from_path, to_path = child_capture._path_for(actual), detached._path_for(actual)
+    from_path, to_path = (
+        child_capture._path_for(actual),
+        _receiving_path(detached, actual),
+    )
+    if from_path and _identity(detached.authority, actual) is _ABSENT:
+        # Compare the complete authoritative chains. The class may have
+        # been created after either chain's historical graphs were committed.
+        from_path = child_capture._path_for(from_path[-1].edge.subject)
     prefix = 0
     for left, right in zip(from_path, to_path):
         if left.edge.identity != right.edge.identity:
@@ -339,6 +386,8 @@ def _project_record(
             mapped = True
             continue
         direct.append((slot, historical))
+    if mapped and _graph_binding(mapping_path[0].source, actual) is None:
+        raise NotAcceptable("migration_dependency_missing")
     if route is None and (
         mapped
         and from_path
