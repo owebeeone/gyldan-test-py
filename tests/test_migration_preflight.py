@@ -672,6 +672,75 @@ def test_assignment_report_context_belongs_to_the_escaping_error(policy):
         assert root.get_instance(record).get_property("duration_seconds") == _number(-5)
 
 
+@pytest.mark.parametrize("policy", tuple(ValidatorRetention))
+def test_assignment_selector_covers_early_binding_refusals(policy):
+    _, _, root, concept, record = _setup()
+    root.start_transaction()
+    item = root.get_instance(concept)
+    parts = item.define_property("parts", PropertyType.STRING, False)
+    root.get_instance(parts).set_property("shape", _text("map"))
+    root.get_instance(record).set_keyed_property("parts", False, _text("Existing"))
+    root.commit()
+    definitions = {
+        prop.name: prop.identity for prop in root.schema(concept)[concept].properties
+    }
+
+    def fresh(new):
+        with pytest.raises(NotAcceptable, match="invalid_migration_result"):
+            new.remove("parts", QueryKey(False))
+        assert new.get("parts", QueryKey(False)) == _text("Existing")
+        raise NotAcceptable(
+            "invalid_migration_result", "independent converter validation"
+        ) from None
+
+    for action, name, key, definition in (
+        (
+            lambda new: new.set("duration_seconds", _number(9)),
+            "duration_seconds",
+            QueryKey(None),
+            definitions["duration_seconds"],
+        ),
+        (
+            lambda new: new.remove("parts", QueryKey(False)),
+            "parts",
+            QueryKey(False),
+            parts,
+        ),
+        (
+            lambda new: new.set("unknown_field", _number(9), QueryKey(0)),
+            "unknown_field",
+            QueryKey(0),
+            None,
+        ),
+        (fresh, "", None, None),
+    ):
+        root.set_migration_runner(
+            _Runner(lambda invocation, old, new, action=action: action(new))
+        )
+        proposal = _proposal(
+            root,
+            concept,
+            convert=True,
+            output_definitions=(definitions["title"],),
+            validator_policy=policy,
+        )
+        assessed, rows = _check(root, root.prepare_schema_change(proposal))
+        assert (
+            assessed.complete and not assessed.eligible and assessed.blocking_count == 1
+        )
+        (row,) = rows
+        assert row.record == record and row.actual_concept == concept
+        assert (row.definition, row.property, row.key) == (definition, name, key)
+        assert (row.outcome, row.reason, row.blocks_publication) == (
+            MigrationOutcome.CONVERSION_FAILED,
+            "invalid_migration_result",
+            True,
+        )
+    assert root.get_instance(record).get_keyed_property("parts", False) == _text(
+        "Existing"
+    )
+
+
 def test_returned_runtime_manifest_distinguishes_dependency_and_interpreter_changes():
     _, _, root, concept, _ = _setup()
     calls = []
@@ -689,6 +758,9 @@ def test_returned_runtime_manifest_distinguishes_dependency_and_interpreter_chan
     def manifest(**overrides):
         return canonical_json({**loads(_MANIFEST), **overrides}).decode("utf-8")
 
+    class ManifestString(str):
+        pass
+
     for returned, reason in (
         (manifest(environment_digest="1" * 64), "migration_dependency_changed"),
         (manifest(modules=[["example", "2" * 64]]), "migration_dependency_changed"),
@@ -697,6 +769,7 @@ def test_returned_runtime_manifest_distinguishes_dependency_and_interpreter_chan
         (_MANIFEST + "\n", "migration_runtime_mismatch"),
         ("{", "migration_runtime_mismatch"),
         (None, "migration_runtime_mismatch"),
+        (ManifestString(_MANIFEST), "migration_runtime_mismatch"),
     ):
         runner.manifest = returned
         report, rows = _check(root, prepared)

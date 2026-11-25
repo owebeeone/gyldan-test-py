@@ -424,8 +424,9 @@ class _Issue:
 
 
 class _AssignmentError(NotAcceptable):
-    def __init__(self, reason, definition, key):
+    def __init__(self, reason, property_name, key, definition):
         super().__init__(reason)
+        self.property_name = property_name
         self.definition = definition
         self.key = key
 
@@ -434,8 +435,8 @@ class _AssignmentError(NotAcceptable):
             Outcome.CONVERSION_FAILED,
             self.reason,
             True,
-            self.definition.identity,
-            self.definition.name,
+            self.definition,
+            self.property_name,
             self.key,
         )
 
@@ -637,20 +638,19 @@ class _Target(_Record):
     def _assignment(self, name, key, value):
         self._check()
         selector = _slot(self._id, name, key)
+        key = QueryKey(selector.property_instance_id)
         definition = self._properties.get(name)
-        if definition is None:
-            raise NotAcceptable("invalid_migration_result")
+        definition_id = None if definition is None else definition.identity
         outputs = self._scan.prepared.proposal.output_definitions
-        if outputs and definition.identity not in outputs:
-            raise NotAcceptable("invalid_migration_result")
-        key = QueryKey(key)
         try:
+            if definition_id is None or outputs and definition_id not in outputs:
+                raise NotAcceptable("invalid_migration_result")
             if value is None:
                 _slot_shape(definition, key)
             else:
                 self._scan.validate_value(self, definition, key, value)
         except NotAcceptable as error:
-            raise _AssignmentError(error.reason, definition, key) from error
+            raise _AssignmentError(error.reason, name, key, definition_id) from error
         self._result.owned[selector] = value
         if value is None:
             self._result.values.pop(selector, None)
