@@ -151,14 +151,17 @@ def _normal_proposal(proposal, version):
 
 
 def _manifest_digest(text):
-    text = _text(text, nonempty=True)
+    try:
+        text = _text(text, nonempty=True)
+    except NotAcceptable as error:
+        raise NotAcceptable("invalid_migration") from error
     encoded = text.encode("utf-8")
     if len(encoded) > 4 * 1024 * 1024:
         raise NotAcceptable("value_too_large")
     try:
         data = json.loads(text)
-        if not isinstance(data, dict) or canonical_json(data) != encoded:
-            raise ValueError("manifest is not a canonical JSON object")
+        if not isinstance(data, dict):
+            raise TypeError("manifest is not a JSON object")
         if (
             set(data)
             != {
@@ -173,7 +176,7 @@ def _manifest_digest(text):
         ):
             raise ValueError("invalid manifest fields")
         if any(
-            not isinstance(data[key], str)
+            not isinstance(data[key], str) or not data[key]
             for key in (
                 "implementation",
                 "python_version",
@@ -184,8 +187,10 @@ def _manifest_digest(text):
         if not _is_sha256(data["environment_digest"]):
             raise ValueError("invalid environment digest")
         modules = data["modules"]
-        if not isinstance(modules, list) or len(modules) > 256:
-            raise ValueError("invalid manifest modules")
+        if not isinstance(modules, list):
+            raise TypeError("invalid manifest modules")
+        if len(modules) > 256:
+            raise NotAcceptable("value_too_large")
         previous = None
         for module in modules:
             if (
@@ -200,7 +205,11 @@ def _manifest_digest(text):
             if previous is not None and name <= previous:
                 raise ValueError("unordered or repeated module")
             previous = name
-    except (TypeError, ValueError) as error:
+        if canonical_json(data) != encoded:
+            raise ValueError("manifest is not canonical JSON")
+    except NotAcceptable:
+        raise
+    except (TypeError, ValueError, RecursionError) as error:
         raise NotAcceptable("invalid_migration") from error
     return sha256(encoded).digest()
 
@@ -621,11 +630,7 @@ class _Record:
             result = self._scan.trial(identity, actual)
             if issue := next((row for row in result.issues if row.blocks), None):
                 raise NotAcceptable(issue.reason)
-        record = _Record(
-            self._scan, self._lifetime, self._side, identity, actual, result
-        )
-        record._record_schema()
-        return record
+        return _Record(self._scan, self._lifetime, self._side, identity, actual, result)
 
 
 class _Target(_Record):
@@ -780,7 +785,10 @@ class _Scan:
         try:
             with migration_callback():
                 manifest = prepared._runner.runtime_manifest()
-                runtime_digest = _manifest_digest(manifest)
+                try:
+                    runtime_digest = _manifest_digest(manifest)
+                except NotAcceptable as error:
+                    raise NotAllowed("migration_runtime_mismatch") from error
                 if manifest != script.runtime_manifest:
                     expected, supplied = (
                         json.loads(script.runtime_manifest),

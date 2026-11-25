@@ -100,6 +100,8 @@ that lock. COW boundaries remain anchored to creation. Trials stream Core Py
 report rows, including blocking structural fallback conflicts, and use the
 shared canonical evidence and token encoding. Each retained COW boundary
 contributes a scan digest for its unchanged capture without trialing records.
+Following a reference records the referenced record's existence. Accessing
+its schema adds the captured graph to the read evidence.
 The publisher must be idle. Independent read-only and fixed endpoints can
 still assess their committed views. The callback guard covers report
 cancellation decisions, transaction lifecycle, edits and builder buffers

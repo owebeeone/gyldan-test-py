@@ -1,11 +1,13 @@
 from dataclasses import replace
 from hashlib import sha256
+from json import loads
 from uuid import uuid4
 
 import pytest
 from gyldan_core import (
     HandleEnum,
     LayerChange,
+    MigrationFailed,
     NotAcceptable,
     NotAllowed,
     NotThere,
@@ -19,6 +21,7 @@ from gyldan_core.migrations import (
     MigrationMode,
     MigrationOutcome,
     MigrationProposal,
+    MigrationReportRow,
     PythonMigrationScript,
     ValidatorRetention,
     canonical_json,
@@ -34,6 +37,16 @@ _MANIFEST = canonical_json(
         "python_version": "3.13.5",
         "cache_tag": "test",
         "environment_digest": "0" * 64,
+        "modules": [],
+    }
+).decode("utf-8")
+_NATIVE_MANIFEST = canonical_json(
+    {
+        "runner": "gyldan.python_migration.v1",
+        "implementation": "cpython",
+        "python_version": "3.13.5",
+        "cache_tag": "native-fixture",
+        "environment_digest": "a" * 64,
         "modules": [],
     }
 ).decode("utf-8")
@@ -131,15 +144,24 @@ def _fixture_uuid(number, *, counted=False):
     return f"00000000-0000-4000-8000-{number:012}"
 
 
-def test_admitted_assessment_evidence_matches_native_fixture():
-    uid = _fixture_uuid
-    ids = iter(uid(number, counted=True) for number in range(1, 30) if number != 8)
-    storage = MemoryStorage(ids=lambda: next(ids), database_id=uid(500))
+def _native_fixture_root(*, omit_attempts=()):
+    ids = iter(
+        _fixture_uuid(number, counted=True)
+        for number in range(1, 30)
+        if number not in omit_attempts
+    )
+    storage = MemoryStorage(ids=lambda: next(ids), database_id=_fixture_uuid(500))
     root = storage.get_handle("main")
     # Match the native fixture's bootstrap coordinate without adding model data.
     root.start_transaction()
     root.set_store_property("fixture_seed", _number(1))
     root.commit()
+    return root
+
+
+def test_admitted_assessment_evidence_matches_native_fixture():
+    uid = _fixture_uuid
+    root = _native_fixture_root(omit_attempts=(8,))
     root.start_transaction()
     subject = root.get_concept("concept").get_concept_builder("Sample").build()
     schema = root.get_instance(subject)
@@ -168,24 +190,13 @@ def test_admitted_assessment_evidence_matches_native_fixture():
         MigrationOutcome.PASSES_UNCHANGED
     ]
 
-    runtime = canonical_json(
-        {
-            "runner": "gyldan.python_migration.v1",
-            "implementation": "cpython",
-            "python_version": "3.13.5",
-            "cache_tag": "native-fixture",
-            "environment_digest": "a" * 64,
-            "modules": [],
-        }
-    ).decode("utf-8")
-
     def rebind(invocation, old, new):
         assert old.keys("parts") == (QueryKey(False), QueryKey("a"))
         assert new.keys("parts") == ()
         new.set("parts", _number(9), "new")
         assert new.get("parts", "new") == _number(9)
 
-    root.set_migration_runner(_Runner(rebind, runtime))
+    root.set_migration_runner(_Runner(rebind, _NATIVE_MANIFEST))
     source = "class Rebind:\n    pass\n"
     original = next(
         prop
@@ -208,7 +219,7 @@ def test_admitted_assessment_evidence_matches_native_fixture():
         ),
         name="assessed_change",
         script=PythonMigrationScript(
-            source, "Rebind", runtime, sha256(source.encode()).digest()
+            source, "Rebind", _NATIVE_MANIFEST, sha256(source.encode()).digest()
         ),
     )
     converted, rows = _check(root, root.prepare_schema_change(proposal))
@@ -267,6 +278,96 @@ def test_admitted_assessment_evidence_matches_native_fixture():
         assert observed == expected
         canonical_rows = {canonical_json(encode_read(row)) for row in assessment._reads}
         assert len(canonical_rows) == 20
+
+
+def test_reference_acquisition_attests_only_observed_metadata():
+    uid = _fixture_uuid
+    root = _native_fixture_root()
+    root.start_transaction()
+    concepts = root.get_concept("concept")
+    subject = concepts.get_concept_builder("Subject").build()
+    schema = root.get_instance(subject)
+    field_id = schema.define_property("value", PropertyType.NUMBER, False)
+    record = schema.create_instance()
+    root.get_instance(record).set_property("value", _number(7))
+    peer_concept = concepts.get_concept_builder("Peer").build()
+    peer = root.get_instance(peer_concept).create_instance()
+    root.commit()
+    assert (subject, field_id, record, peer_concept, peer) == tuple(
+        map(uid, range(3, 8))
+    )
+    assert root.get_version() == Version((LayerChange(uid(500), 2),))
+    mode = "acquire"
+
+    def follow(invocation, old, new):
+        assert invocation.migration == uid(8)
+        for owner in (old, new):
+            linked = owner.reference(peer)
+            if mode == "identity":
+                assert linked.uuid == peer
+                assert linked.concept_uuid == peer_concept
+            elif mode == "schema":
+                assert len(linked.schema.digest) == 32
+
+    root.set_migration_runner(_Runner(follow, _NATIVE_MANIFEST))
+    source = "class Trial:\n    pass\n"
+    group = PropertyDescriptor(
+        uid(100), "group_name", PropertyType.STRING, True, _text("A")
+    )
+    proposal = replace(
+        _proposal(root, subject, add=(group,)),
+        name="assessed_change",
+        script=PythonMigrationScript(
+            source, "Trial", _NATIVE_MANIFEST, sha256(source.encode()).digest()
+        ),
+    )
+    prepared = root.prepare_schema_change(proposal)
+    acquisitions, rows = _check(root, prepared)
+    assert acquisitions.eligible and [row.record for row in rows] == [record]
+    mode = "identity"
+    identities, _ = _check(root, prepared)
+    assert identities.read_set_digest == acquisitions.read_set_digest
+    assert identities._digest == acquisitions._digest
+    mode = "schema"
+    schemas, rows = _check(root, prepared)
+    assert schemas.eligible and [row.record for row in rows] == [record]
+    assert {
+        row.step for assessment in (acquisitions, schemas) for row in assessment._reads
+    } == {uid(8)}
+
+    def canonical_rows(assessment):
+        return {canonical_json(encode_read(row)) for row in assessment._reads}
+
+    baseline = canonical_rows(acquisitions)
+    observed = canonical_rows(schemas)
+    extra = {
+        canonical_json(encode_read(row))
+        for row in schemas._reads
+        if row.kind == "schema" and row.record == peer
+    }
+    assert len(extra) == 2
+    assert {
+        (row.kind, row.side) for row in acquisitions._reads if row.record == peer
+    } == {("existence", "source"), ("existence", "target")}
+    assert observed == baseline | extra
+    assert len(baseline) == 14 and len(observed) == 16
+    for assessment, read_hash, scan_hash, assessment_hash in (
+        (
+            acquisitions,
+            "d6a00d711d73833891a941c2060f1dbf14733d12cfe4cbcbcb3245dbce558ebc",
+            "060dadd853a86458f894be0b5d0297a3121bc9d6d0a084293b627105d6b8538e",
+            "77a7c2a3058566be216701dd2acfa12ee07d6307becb9640d563f5435709467b",
+        ),
+        (
+            schemas,
+            "5cbe8930dcf5247410bcf841cd3f94c0f55e88a19afd80ccc8b7ec82f57c1a76",
+            "47a64b1aa9a775063125ab63e1ab3564951edc0d1d5b31f4800f9794d315d280",
+            "47bfa26abdd822c76feb2b741013be59ad5636ae09e28fd89ae8097a1e191783",
+        ),
+    ):
+        assert assessment.read_set_digest.hex() == read_hash
+        assert assessment._scans == ((uid(500), bytes.fromhex(scan_hash)),)
+        assert assessment._digest.hex() == assessment_hash
 
 
 def test_split_scans_pinned_overlay_and_child_subclass_without_an_attempt():
@@ -484,6 +585,133 @@ def test_retained_validator_issues_block_only_under_repair_policy_or_assignment(
     assert rows[0].outcome is MigrationOutcome.CONVERSION_FAILED
     assert rows[0].reason == "validator_failed"
     assert root.get_instance(record).get_property("duration_seconds") == _number(125)
+
+
+@pytest.mark.parametrize("policy", tuple(ValidatorRetention))
+def test_assignment_report_context_belongs_to_the_escaping_error(policy):
+    _, storage, root, concept, record = _setup()
+    root.start_transaction()
+    root.get_instance(record).set_property("duration_seconds", _number(-5))
+    root.commit()
+    original = next(
+        prop
+        for prop in root.schema(concept)[concept].properties
+        if prop.name == "duration_seconds"
+    )
+    tightened = replace(
+        original, metadata=(("validator", _text((value >= 0).to_json())),)
+    )
+    proposal = _proposal(
+        root,
+        concept,
+        update={"duration_seconds": tightened},
+        convert=True,
+        validator_policy=policy,
+    )
+    case = None
+
+    def convert(invocation, old, new):
+        if case == "escape":
+            new.set("duration_seconds", _number(-2))
+            pytest.fail("invalid assignment reached the target")
+        try:
+            new.set("duration_seconds", _number(-2))
+        except NotAcceptable as error:
+            assert error.reason == "validator_failed"
+            assert new.get("duration_seconds") == _number(-5)
+            if case == "cause":
+                raise MigrationFailed(
+                    invocation.migration,
+                    invocation.handle,
+                    invocation.record,
+                    phase="execute",
+                ) from error
+        else:
+            pytest.fail("invalid assignment was accepted")
+        if case == "fresh":
+            raise NotAcceptable(
+                "validator_failed", "independent converter validation"
+            ) from None
+        if case == "different":
+            raise NotAcceptable("invalid_migration_result") from None
+        new.set("duration_seconds", _number(2))
+        assert new.get("duration_seconds") == _number(2)
+
+    root.set_migration_runner(_Runner(convert))
+    prepared = root.prepare_schema_change(proposal)
+    for case, reason, attributed in (
+        ("escape", "validator_failed", True),
+        ("cause", "validator_failed", True),
+        ("fresh", "validator_failed", False),
+        ("different", "invalid_migration_result", False),
+        ("corrected", "passes_after_conversion", False),
+    ):
+        assessment, rows = _check(root, prepared)
+        (row,) = rows
+        assert assessment.complete and assessment.eligible == (case == "corrected")
+        assert row == MigrationReportRow(
+            database_uuid=storage.database_id(),
+            handle=root.get_version().layers[0].handle_uuid,
+            handle_label="root",
+            version=root.get_version(),
+            record=record,
+            actual_concept=concept,
+            definition=original.identity if attributed else None,
+            property="duration_seconds" if attributed else "",
+            key=QueryKey(None) if attributed else None,
+            migration=prepared._migration,
+            step=prepared._migration,
+            outcome=(
+                MigrationOutcome.PASSES_AFTER_CONVERSION
+                if case == "corrected"
+                else MigrationOutcome.CONVERSION_FAILED
+            ),
+            reason=reason,
+            blocks_publication=case != "corrected",
+        )
+        assert root.get_instance(record).get_property("duration_seconds") == _number(-5)
+
+
+def test_returned_runtime_manifest_distinguishes_dependency_and_interpreter_changes():
+    _, _, root, concept, _ = _setup()
+    calls = []
+    runner = _Runner(lambda invocation, old, new: calls.append(invocation))
+    root.set_migration_runner(runner)
+    proposal = _proposal(root, concept, convert=True)
+    prepared = root.prepare_schema_change(proposal)
+    unchanged, rows = _check(root, prepared)
+    assert unchanged.complete and unchanged.eligible
+    assert unchanged.runtime_digest == sha256(_MANIFEST.encode()).digest()
+    assert (
+        len(calls) == 1 and rows[0].outcome is MigrationOutcome.PASSES_AFTER_CONVERSION
+    )
+
+    def manifest(**overrides):
+        return canonical_json({**loads(_MANIFEST), **overrides}).decode("utf-8")
+
+    for returned, reason in (
+        (manifest(environment_digest="1" * 64), "migration_dependency_changed"),
+        (manifest(modules=[["example", "2" * 64]]), "migration_dependency_changed"),
+        (manifest(cache_tag="different"), "migration_runtime_mismatch"),
+        (manifest(implementation=""), "migration_runtime_mismatch"),
+        (_MANIFEST + "\n", "migration_runtime_mismatch"),
+        ("{", "migration_runtime_mismatch"),
+        (None, "migration_runtime_mismatch"),
+    ):
+        runner.manifest = returned
+        report, rows = _check(root, prepared)
+        assert not report.complete and not report.eligible
+        assert report.runtime_digest is None and len(calls) == 1
+        assert [(row.outcome, row.reason, row.blocks_publication) for row in rows] == [
+            (MigrationOutcome.UNREADABLE, reason, True),
+        ]
+
+    malformed = replace(
+        proposal,
+        script=replace(proposal.script, runtime_manifest=manifest(cache_tag="")),
+    )
+    with pytest.raises(NotAcceptable, match="invalid_migration"):
+        root.prepare_schema_change(malformed)
 
 
 def test_copied_target_requires_declared_source_but_step_owned_output_is_readable():
