@@ -345,6 +345,11 @@ class _Handle(Handle):
         _uuid(instance_id)
         return self._read_capture().access(instance_id, explicit=True)
 
+    def run_migrations(self, concept_id):
+        self._writing()
+        _uuid(concept_id)
+        return self._read_capture().run(concept_id)
+
     def prepare_schema_change(self, proposal):
         from .migrations import _prepare
 

@@ -34,12 +34,21 @@ from .migrations import (
     _Scan,
     _visible_record,
 )
-from .schema import _definitions, _entries, _get, _parents, _slot
+from .schema import (
+    _definitions,
+    _entries,
+    _get,
+    _is_a,
+    _parents,
+    _require_concept,
+    _slot,
+)
 from .state import (
     _ABSENT,
     _DELETED,
     _frozen,
     _identity,
+    _instances,
     _migration_authority,
     _raw,
     _Transaction,
@@ -666,15 +675,18 @@ class ReadCapture:
             )
         return replace(original, edits=_frozen(edits))
 
+    def _pending_path(self, record, actual):
+        if record in self.results or self.tx is not None and record in self.tx.created:
+            return ()
+        return _suffixed(
+            self.owner, self.view, self.tx, record, actual, self._path_for(actual)
+        )
+
     def access(self, record, *, explicit=False):
         actual = _identity(self.view, record, self.tx)
         if actual is _ABSENT:
             raise NotThere("instance")
-        if record in self.results or self.tx is not None and record in self.tx.created:
-            return False
-        path = _suffixed(
-            self.owner, self.view, self.tx, record, actual, self._path_for(actual)
-        )
+        path = self._pending_path(record, actual)
         if not path:
             return False
         implicit = False
@@ -708,18 +720,8 @@ class ReadCapture:
                     implicit = True
             elif self.handle._tx is None or self.handle._tx.identity != self.attempt:
                 raise NotAllowed("migration_context_ended")
-        self._batch = {}
-        self._prefixes = dict(self._accepted_prefixes)
-        self._dependencies = {}
         try:
-            self._evaluate(record, actual, path)
-            while self._dependencies:
-                dependency, (kind, pending) = self._dependencies.popitem()
-                self._evaluate(dependency, kind, pending)
-            attached = self._attach() if self.mode is MigrationMode.LIVE else False
-            self.results.update(self._batch)
-            self._accepted_prefixes = self._prefixes
-            return attached
+            return bool(self._materialize(((record, actual, path),)))
         except BaseException:
             if (
                 implicit
@@ -729,6 +731,42 @@ class ReadCapture:
                 self.handle.rollback()
                 self.attempt = None
             raise
+
+    def run(self, concept):
+        _require_concept(self.view, concept, self.tx)
+        selected, inheritance = {}, {}
+        for record in _instances(self.view, self.tx):
+            actual = _identity(self.view, record, self.tx)
+            if actual not in inheritance:
+                inheritance[actual] = _is_a(self.view, actual, concept, self.tx)
+            if inheritance[actual]:
+                selected[record] = actual
+        candidates = (
+            (record, selected[record], self._pending_path(record, selected[record]))
+            for record in sorted(selected)
+        )
+        attached = self._materialize(candidates)
+        return len(attached.intersection(selected))
+
+    def _materialize(self, candidates):
+        self._batch = {}
+        self._prefixes = dict(self._accepted_prefixes)
+        self._dependencies = {}
+        try:
+            for record, actual, path in candidates:
+                if path:
+                    self._evaluate(record, actual, path)
+            while self._dependencies:
+                dependency, (kind, pending) = self._dependencies.popitem()
+                self._evaluate(dependency, kind, pending)
+            attached = (
+                self._attach()
+                if self._batch and self.mode is MigrationMode.LIVE
+                else set()
+            )
+            self.results.update(self._batch)
+            self._accepted_prefixes = self._prefixes
+            return attached
         finally:
             self._batch = None
             self._prefixes = None
@@ -1052,9 +1090,9 @@ class ReadCapture:
             if not _same_observations(self.view, self.tx, current, result):
                 raise NotAllowed("migration_capture_changed")
         if not batch:
-            return False
+            return set()
         self.handle._tx = _receipt_batch(self.handle, current, batch, self._prefixes)
-        return True
+        return {result.record for result in batch}
 
     def _accepted_prefix(self, record, actual, step, route, source_version):
         target = self._path_for(actual)[-1].target.id

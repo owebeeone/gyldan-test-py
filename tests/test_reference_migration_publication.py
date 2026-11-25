@@ -4,6 +4,7 @@ from uuid import uuid4
 import pytest
 from gyldan_core import (
     HandleEnum,
+    MigrationFailed,
     NotAcceptable,
     NotAllowed,
     NotThere,
@@ -168,6 +169,133 @@ def test_default_only_publication_and_strict_validator_refusal():
     assert root.get_instance(identity).get_property_or("group") is None
     root.commit()
     assert objects.get(identity).group == "team" and not root.in_transaction()
+
+
+def test_bulk_migration_attaches_once_after_all_selected_records_pass():
+    catalog, root, subject, (current, earlier), runner = _world()
+    settings_id, settings = _settings(root)
+    root.start_transaction()
+    builder = root.get_concept("concept").get_concept_builder("DerivedRun")
+    builder.set_keyed_property("extends", subject, metadata.reference(subject))
+    derived = builder.build()
+    waiting = {}
+    for seconds in (251, 317):
+        record = root.get_instance(derived).create_instance()
+        root.get_instance(record).set_property("seconds", number(seconds))
+        waiting[record] = seconds
+    root.commit()
+    prior = root.snapshot(committed=True)
+    last = max(waiting)
+    fail_last = False
+
+    def convert(old, new):
+        if fail_last:
+            with pytest.raises(NotAllowed, match="migration_transaction_control"):
+                root.run_migrations(subject)
+            if old.uuid == last:
+                new.set("minutes", metadata.text("invalid"))
+        _split(old, new)
+
+    runner.converters["Split"] = convert
+    prepared, assessed = _assess(root, _split_proposal(root, subject))
+    assert assessed.eligible
+    root.start_transaction()
+    _stage(root, prepared, assessed)
+    step = root.get_instance(subject).get_property("migration_head").value
+    root.commit()
+    target = root.get_instance(step).get_property("target_schema").value
+
+    def selector(record):
+        return f"{record}/{target}"
+
+    assert root.get_instance(current).get_property("minutes") == number(2)
+    root.commit()
+    before = root.get_version()
+    calls = len(runner.calls)
+    read_only = catalog.open(name="reference", read_only=True).get_handle("root")
+    for view, reason in (
+        (root, "no_transaction"),
+        (root.snapshot(committed=True), "fixed"),
+        (read_only, "read_only"),
+    ):
+        with pytest.raises(NotAllowed, match=reason):
+            view.run_migrations(subject)
+        assert view.get_version() == before and not view.in_transaction()
+    assert len(runner.calls) == calls
+
+    root.start_transaction()
+    assert root.get_instance(earlier).get_property("minutes") == number(3)
+    settings.set_property("notes", metadata.text("pending"))
+    pending = root.transaction_info()
+    existing = root.get_keyed_property("migration_applied", selector(earlier))
+    calls = len(runner.calls)
+    fail_last = True
+    with pytest.raises(MigrationFailed) as failed:
+        root.run_migrations(subject)
+    assert failed.value.record_uuid == last and failed.value.property == "minutes"
+    assert [call.record for call in runner.calls[calls:]] == sorted(waiting)
+    assert root.transaction_info() == pending and root.get_version() == before
+    assert root.get_keyed_property("migration_applied", selector(earlier)) == existing
+    assert settings.get_property("notes") == metadata.text("pending")
+    for record in waiting:
+        with pytest.raises(NotThere, match="store_property"):
+            root.get_keyed_property("migration_applied", selector(record))
+
+    fail_last = False
+    assert root.run_migrations(subject) == len(waiting)
+    calls = len(runner.calls)
+    assert root.run_migrations(subject) == 0 and len(runner.calls) == calls
+    assert root.transaction_info() == pending
+    for record, seconds in waiting.items():
+        assert root.get_instance(record).get_property("minutes") == number(
+            seconds // 60
+        )
+        assert prior.get_instance(record).get_property("seconds") == number(seconds)
+    assert len(runner.calls) == calls
+    root.rollback()
+    assert root.get_version() == before and not root.in_transaction()
+    assert settings.get_property_or("notes") is None
+    for record in (earlier, *waiting):
+        with pytest.raises(NotThere, match="store_property"):
+            root.get_keyed_property("migration_applied", selector(record))
+
+    root.start_transaction()
+    assert root.run_migrations(subject) == len(waiting) + 1
+    root.commit()
+    reopened = catalog.open(name="reference").get_handle("root")
+    for record, seconds in ((current, 125), (earlier, 187), *waiting.items()):
+        instance = reopened.get_instance(record)
+        assert instance.get_property("minutes") == number(seconds // 60)
+        assert instance.get_property("remainder") == number(seconds % 60)
+        assert reopened.get_keyed_property("migration_applied", selector(record))
+    assert reopened.get_instance(settings_id).get_property_or("notes") is None
+    assert (
+        not reopened.in_transaction() and len(runner.calls) == calls + len(waiting) + 1
+    )
+
+    overlay = reopened.create_handle(HandleEnum.OVERLAY)
+    overlay.start_transaction()
+    builder = overlay.get_instance(subject).get_concept_builder("")
+    builder.set_property("minutes", number(6))
+    builder.set_property("remainder", number(7))
+    created = builder.build()
+    created_receipt = overlay.get_keyed_property("migration_applied", selector(created))
+    settings_type = settings.get_concept_id()
+    unrelated = overlay.get_instance(settings_type).create_instance()
+    pending = overlay.transaction_info()
+    assert overlay.run_migrations(subject) == overlay.run_migrations(settings_type) == 0
+    assert overlay.transaction_info() == pending
+    assert (
+        overlay.get_keyed_property("migration_applied", selector(created))
+        == created_receipt
+    )
+    assert overlay.get_instance(created_receipt.value).get_property(
+        "kind"
+    ) == metadata.text("created")
+    for record in (current, earlier, *waiting, unrelated):
+        with pytest.raises(NotThere, match="store_property"):
+            overlay.get_keyed_property("migration_applied", selector(record))
+    overlay.rollback()
 
 
 def test_stage_requires_original_endpoint_attempt_and_issued_complete_token():
