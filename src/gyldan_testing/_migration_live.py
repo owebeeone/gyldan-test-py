@@ -26,7 +26,14 @@ from gyldan_core.migrations import (
 
 from . import _migration_metadata as metadata
 from ._migration_schema import _apply_detached, _graph, _same_binding
-from .migrations import _Binding, _origin_slot, _Result, _runtime_identity, _Scan
+from .migrations import (
+    _Binding,
+    _origin_slot,
+    _Result,
+    _runtime_identity,
+    _Scan,
+    _visible_record,
+)
 from .schema import _definitions, _entries, _get, _parents, _slot
 from .state import (
     _ABSENT,
@@ -419,6 +426,18 @@ def _already_current(owner, view, tx, record, actual, steps):
     return False
 
 
+def _receiving_source(owner, view, anchor):
+    if not _at_or_before(anchor, _version(view)):
+        raise NotAcceptable("migration_dependency_missing")
+    source = metadata.view_at(owner, anchor)
+    offset = len(view) - len(source)
+    if offset < 0 or tuple(unit for unit, _ in view[offset:]) != tuple(
+        unit for unit, _ in source
+    ):
+        raise NotAcceptable("migration_dependency_missing")
+    return view[:offset] + source
+
+
 def _suffixed(owner, view, tx, record, actual, path):
     latest = next(
         (
@@ -428,7 +447,35 @@ def _suffixed(owner, view, tx, record, actual, path):
         ),
         -1,
     )
-    return path[latest + 1 :]
+    if latest + 1 == len(path):
+        return ()
+    _, origin = _visible_record(view, record, tx)
+    record_owner = next(
+        (unit for unit, _ in view if origin is not None and unit.identity == origin[1]),
+        None,
+    )
+    # Earlier steps may predate this record, even when the concept existed.
+    # Resolve each exact source before using its absence as evidence of birth.
+    for index in range(latest + 1, len(path)):
+        step = path[index]
+        source = _receiving_source(owner, view, step.source.anchor)
+        if record_owner is not None and all(
+            layer.handle_uuid != record_owner.identity
+            for layer in step.target.anchor.layers
+        ):
+            # Receiving projections can prepend newer local data. A record in
+            # such a layer could not have existed when the edge was applied.
+            if not _at_or_before(
+                step.target.anchor, _version(record_owner.initial_parent)
+            ):
+                raise NotAcceptable("migration_dependency_missing")
+            continue
+        previous = _identity(source, record)
+        if previous is not _ABSENT:
+            if previous != actual:
+                raise NotAcceptable("migration_dependency_missing")
+            return path[index:]
+    return ()
 
 
 def _typed_rows(reads):
@@ -709,19 +756,8 @@ class ReadCapture:
         self._batch[record] = result
         return result
 
-    def _receiving_source(self, anchor):
-        if not _at_or_before(anchor, self.version):
-            raise NotAcceptable("migration_dependency_missing")
-        source = metadata.view_at(self.owner, anchor)
-        offset = len(self.view) - len(source)
-        if tuple(unit for unit, _ in self.view[offset:]) != tuple(
-            unit for unit, _ in source
-        ):
-            raise NotAcceptable("migration_dependency_missing")
-        return self.view[:offset] + source
-
     def _receiving_target(self, anchor):
-        exact = self._receiving_source(anchor)
+        exact = _receiving_source(self.owner, self.view, anchor)
         boundary = len(exact) - len(anchor.layers)
         # Keep receiver identities while excluding data written in layers
         # created after this target epoch.
@@ -729,7 +765,7 @@ class ReadCapture:
         return prefix + exact[boundary:]
 
     def _run(self, record, actual, path, *, prefix_only=False):
-        source = self._receiving_source(path[0].source.anchor)
+        source = _receiving_source(self.owner, self.view, path[0].source.anchor)
         source_version = _version(source)
         terminal_step = self._path_for(actual)[-1].edge.identity
         if _identity(source, record) != actual:
@@ -979,8 +1015,10 @@ class ReadCapture:
         if source:
             physical, pending = self.view, self.tx
             if limit is not None and limit < len(available):
-                physical = self._receiving_source(
-                    available[limit].source.anchor if limit else schema.anchor
+                physical = _receiving_source(
+                    self.owner,
+                    self.view,
+                    available[limit].source.anchor if limit else schema.anchor,
                 )
                 pending = None
         for name in scan.properties(schema, physical, actual):

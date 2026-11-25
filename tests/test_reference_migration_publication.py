@@ -629,3 +629,181 @@ def test_ordinary_compatible_tail_does_not_reserve_retained_cow():
     assert "team" in root.get_instance(subject).get_property_definitions()
     assert "team" not in cow.get_instance(subject).get_property_definitions()
     cow.rollback()
+
+
+def _publish_note(root, subject):
+    current = root.schema(subject)[subject]
+    note = PropertyDescriptor(str(uuid4()), "note", T.STRING, False, None)
+    proposal = replace(
+        _split_proposal(root, subject),
+        name="note",
+        script=None,
+        target_graph=(replace(current, properties=(*current.properties, note)),),
+    )
+    prepared, token = _assess(root, proposal)
+    assert token.eligible
+    root.start_transaction()
+    _stage(root, prepared, token)
+    root.commit()
+    return root.get_instance(subject).get_property("migration_head").value
+
+
+def _ordinary_task(root, name="Task", parent=None):
+    builder = root.get_concept("concept").get_concept_builder(name)
+    if parent is not None:
+        builder.set_keyed_property("extends", parent, metadata.reference(parent))
+    actual = builder.build()
+    root.get_instance(actual).define_property("caption", T.STRING, False)
+    return actual
+
+
+def _captioned_record(handle, actual):
+    builder = handle.get_instance(actual).get_concept_builder("")
+    builder.set_property("caption", metadata.text("kept"))
+    return builder.build()
+
+
+@pytest.mark.parametrize("receiving", ["direct", "indirect", "overlay"])
+def test_ordinary_inheritance_refuses_unproven_migration_for_older_records(receiving):
+    catalog, root, subject, _, _ = _world()
+    root.start_transaction()
+    intermediate = (
+        root.get_concept("concept").get_concept_builder("Intermediate").build()
+        if receiving == "indirect"
+        else None
+    )
+    actual = _ordinary_task(root, parent=intermediate)
+    if receiving != "overlay":
+        identity = _captioned_record(root, actual)
+    root.commit()
+    receiver = root
+    if receiving == "overlay":
+        receiver = root.create_handle(HandleEnum.OVERLAY)
+        receiver.start_transaction()
+        identity = _captioned_record(receiver, actual)
+        receiver.commit()
+
+    migration = _publish_note(root, subject)
+    if intermediate is not None:
+        # Keep the child's flattened definitions identical across the proposed edit.
+        root.start_transaction()
+        middle = root.get_instance(intermediate)
+        for definition in (
+            root.get_instance(subject).get_property_definitions().values()
+        ):
+            middle.use_property(definition.get_instance_id())
+        root.commit()
+    target = receiver.get_instance(migration).get_property("target_schema").value
+    if receiver is not root:
+        binding = root.get_instance(migration).get_keyed_property(
+            "bindings", receiver.get_id()
+        )
+        target = (
+            receiver.get_instance(binding.value).get_property("target_schema").value
+        )
+    selector = f"{identity}/{target}"
+    before = root.get_version()
+    receiver_before = receiver.get_version()
+    fixed = receiver.snapshot(committed=True)
+    edited = intermediate if intermediate is not None else actual
+    effective = root.schema(actual)[actual]
+
+    root.start_transaction()
+    root.get_instance(edited).set_keyed_property(
+        "extends", subject, metadata.reference(subject)
+    )
+    if intermediate is not None:
+        pending = root.get_instance(actual).get_property_definitions()
+        assert {
+            name: definition.get_instance_id() for name, definition in pending.items()
+        } == {
+            definition.name: definition.identity for definition in effective.properties
+        }
+    with pytest.raises(SchemaChanged, match="schema_changed"):
+        root.commit()
+    assert root.get_version() == before and not root.in_transaction()
+
+    reopened = catalog.open(name="reference").get_handle("root")
+    recovered = (
+        reopened
+        if receiver is root
+        else next(
+            handle
+            for handle in reopened.iterator()
+            if handle.get_id() == receiver.get_id()
+        )
+    )
+    for view in (receiver, fixed, recovered, recovered.at(receiver_before)):
+        assert view.get_version() == receiver_before
+        assert not view.concept_is_a(actual, subject)
+        assert view.get_instance(identity).get_property("caption") == metadata.text(
+            "kept"
+        )
+        with pytest.raises(NotThere, match="store_property"):
+            view.get_keyed_property("migration_applied", selector)
+        assert not view.in_transaction()
+    assert reopened.get_version() == before
+
+
+@pytest.mark.parametrize("create_first", [False, True])
+@pytest.mark.parametrize("late_overlay", [False, True])
+def test_empty_concept_can_join_migration_and_create_first_target_record(
+    create_first, late_overlay
+):
+    catalog, root, subject, _, runner = _world()
+    root.start_transaction()
+    actual = _ordinary_task(root)
+    unrelated = _ordinary_task(root, "Unrelated")
+    old_record = _captioned_record(root, unrelated)
+    supertype = root.get_concept("concept").get_concept_builder("Supertype").build()
+    root.commit()
+    migration = _publish_note(root, subject)
+    parent_version = root.get_version()
+    receiver = root.create_handle(HandleEnum.OVERLAY) if late_overlay else root
+    old = receiver.snapshot(committed=True)
+
+    receiver.start_transaction()
+    receiver.get_instance(unrelated).set_keyed_property(
+        "extends", supertype, metadata.reference(supertype)
+    )
+    if create_first:
+        new_record = _captioned_record(receiver, actual)
+    receiver.get_instance(actual).set_keyed_property(
+        "extends", subject, metadata.reference(subject)
+    )
+    if not create_first:
+        new_record = _captioned_record(receiver, actual)
+    receiver.commit()
+
+    reopened = catalog.open(name="reference").get_handle("root")
+    if late_overlay:
+        assert reopened.get_version() == parent_version
+        reopened = next(
+            handle
+            for handle in reopened.iterator()
+            if handle.get_id() == receiver.get_id()
+        )
+    assert not old.concept_is_a(actual, subject)
+    with pytest.raises(NotThere, match="instance"):
+        old.get_instance(new_record)
+    assert reopened.concept_is_a(actual, subject)
+    assert reopened.concept_is_a(unrelated, supertype)
+    assert reopened.get_instance(old_record).get_property("caption") == metadata.text(
+        "kept"
+    )
+    target = reopened.get_instance(migration).get_property("target_schema").value
+    selector = f"{new_record}/{target}"
+    for view in (receiver, reopened, reopened.snapshot(committed=True)):
+        assert view.get_instance(new_record).get_property("caption") == metadata.text(
+            "kept"
+        )
+        if create_first:
+            with pytest.raises(NotThere, match="store_property"):
+                view.get_keyed_property("migration_applied", selector)
+        else:
+            pointer = view.get_keyed_property("migration_applied", selector).value
+            assert view.get_instance(pointer).get_property("kind") == metadata.text(
+                "created"
+            )
+        assert not view.in_transaction()
+    assert not runner.calls

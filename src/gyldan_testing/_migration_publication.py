@@ -461,33 +461,39 @@ def _protected_changes(tx, views):
     for source, retained in views.values():
         if retained:
             continue
-        guarded = [
-            identity
-            for identity in _instances(source)
-            if _identity(source, identity) == ROOT_CONCEPT_ID
-            and metadata.heads(source, identity)
-        ]
-        if not guarded:
-            continue
         target = tuple(
             (unit, publication if unit is publisher else pub) for unit, pub in source
         )
-        for actual in guarded:
-            if any(_fallback_conflicts(source, target, actual)):
-                yield source, None, None
+        for actual in _instances(source):
+            if _identity(source, actual) != ROOT_CONCEPT_ID:
+                continue
+            before_heads = frozenset(metadata.heads(source, actual))
+            after_heads = frozenset(metadata.heads(target, actual))
+            if not before_heads and not after_heads:
+                continue
+            if before_heads != after_heads:
+                yield source, target, actual, True
                 continue
             before = _descriptors(source, (actual,))[actual]
             after = _descriptors(target, (actual,)).get(actual)
-            if before != after:
-                yield source, before, after
+            if before != after or any(_fallback_conflicts(source, target, actual)):
+                yield source, target, actual, False
 
 
 def _verify_compatible_tails(tx, views):
     from ._migration_live import _compatible_tail
 
-    for source, before, after in _protected_changes(tx, views):
-        if before is None:
+    for source, target, actual, changed_participation in _protected_changes(tx, views):
+        if changed_participation and any(
+            _identity(source, record) == actual for record in _instances(source)
+        ):
+            raise SchemaChanged("schema_changed")
+        if any(_fallback_conflicts(source, target, actual)):
             raise NotAcceptable("migration_conflict")
+        if changed_participation:
+            continue
+        before = _descriptors(source, (actual,))[actual]
+        after = _descriptors(target, (actual,)).get(actual)
         if not _compatible_tail(before, after):
             raise SchemaChanged("schema_changed")
         _validate_changed_definitions((before,), (after,))
@@ -495,8 +501,7 @@ def _verify_compatible_tails(tx, views):
             item.name for item in before.properties
         }
         if any(
-            slot.property_name in added
-            and _identity(source, slot.record_id) == before.identity
+            slot.property_name in added and _identity(source, slot.record_id) == actual
             for slot in _slots(source)
         ):
             raise SchemaChanged("schema_changed")
