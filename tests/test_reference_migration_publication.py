@@ -631,16 +631,19 @@ def test_ordinary_compatible_tail_does_not_reserve_retained_cow():
     cow.rollback()
 
 
-def _publish_note(root, subject, field="note"):
+def _note_proposal(root, subject, field="note"):
     current = root.schema(subject)[subject]
     note = PropertyDescriptor(str(uuid4()), field, T.STRING, False, None)
-    proposal = replace(
+    return replace(
         _split_proposal(root, subject),
         name=field,
         script=None,
         target_graph=(replace(current, properties=(*current.properties, note)),),
     )
-    prepared, token = _assess(root, proposal)
+
+
+def _publish_note(root, subject, field="note"):
+    prepared, token = _assess(root, _note_proposal(root, subject, field))
     assert token.eligible
     root.start_transaction()
     _stage(root, prepared, token)
@@ -747,6 +750,49 @@ def test_guarded_overlay_publication_uses_the_same_frozen_boundary():
     assert overlay.get_instance(identity).get_property("offset") == number(0)
     with pytest.raises(NotThere, match="instance"):
         root.get_instance(migration)
+
+
+@pytest.mark.parametrize("close_at", ["before_birth", "after_prepare", "after_stage"])
+def test_guarded_overlay_publication_uses_frozen_ancestor_closure(close_at):
+    catalog, root, subject, _, _ = _world()
+    parent = root.create_handle(HandleEnum.OVERLAY)
+    if close_at == "before_birth":
+        root.close()
+    cow = parent.create_handle(HandleEnum.COW)
+    overlay = cow.create_handle(HandleEnum.OVERLAY)
+    before = overlay.get_version()
+    fixed = overlay.snapshot(committed=True)
+
+    prepared, assessed = _assess(overlay, _note_proposal(overlay, subject))
+    assert assessed.eligible
+    root_id = root.get_version().layers[0].handle_uuid
+    root_row = next(row for row in prepared._topology if row[0] == root_id)
+    assert root_row[3] == (close_at == "before_birth")
+    if close_at == "after_prepare":
+        root.close()
+    overlay.start_transaction()
+    attempt = overlay.transaction_info().attempt
+    _stage(overlay, prepared, assessed)
+    if close_at == "after_stage":
+        root.close()
+    assert overlay.get_version() == before
+    assert overlay.transaction_info().attempt == attempt
+    step = overlay.get_instance(subject).get_property("migration_head")
+    committed = overlay.commit()
+    after = overlay.get_version()
+    assert committed == before.layers[0].change_number + 1
+    assert after.layers[1:] == before.layers[1:]
+    assert not overlay.in_transaction()
+    assert fixed.get_version() == before
+    with pytest.raises(NotThere, match="instance"):
+        fixed.get_instance(step.value)
+
+    reopened = catalog.open(name="reference").get_handle("root")
+    recovered = next(
+        handle for handle in reopened.iterator() if handle.get_id() == overlay.get_id()
+    )
+    assert recovered.get_version() == after
+    assert recovered.get_instance(subject).get_property("migration_head") == step
 
 
 @pytest.mark.parametrize("receiving", ["direct", "indirect", "overlay"])

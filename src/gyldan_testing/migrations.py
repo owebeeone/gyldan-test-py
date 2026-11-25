@@ -69,6 +69,7 @@ from .state import (
     _ABSENT,
     _DELETED,
     _capture,
+    _captured_closed,
     _identity,
     _instances,
     _project,
@@ -278,8 +279,9 @@ def _capture_topology(handle, *, include_retained=True):
     )
     publications = {unit.identity: pub for unit, pub in base}
     topology = {}
+    captured_closed = _captured_closed(base)
 
-    def remember(view):
+    def remember(view, closed):
         unit = view[0][0]
         if len(unit.parents) > 1:
             raise NotAcceptable(
@@ -289,15 +291,15 @@ def _capture_topology(handle, *, include_retained=True):
             unit.identity,
             unit.parents[0].identity if unit.parents else None,
             "root" if unit.mode is None else unit.mode.value,
-            unit.closed,
+            closed,
             _version(view),
         )
 
     for unit, _ in base:
-        remember(_project(unit, publications))
+        remember(_project(unit, publications), unit.identity in captured_closed)
     for view, _ in scans.values():
         if view is not base:
-            remember(view)
+            remember(view, view[0][0].closed)
     return base, scans, tuple(topology[key] for key in sorted(topology))
 
 

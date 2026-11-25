@@ -5,7 +5,14 @@ from dataclasses import dataclass, field
 from threading import Lock, RLock
 from types import MappingProxyType
 
-from gyldan_core import DatabaseIdentity, LayerChange, NotAcceptable, NotThere, Version
+from gyldan_core import (
+    DatabaseIdentity,
+    HandleEnum,
+    LayerChange,
+    NotAcceptable,
+    NotThere,
+    Version,
+)
 from gyldan_core.migrations import TransactionOrigin
 from gyldan_core.values import _uuid
 
@@ -41,6 +48,7 @@ class _Unit:
     mode: object
     initial_parent: tuple
     envelope: _Envelope
+    initial_parent_closed: frozenset[str] = frozenset()
     children: tuple = ()
     closed: bool = False
     writer: object = field(default_factory=Lock)
@@ -129,6 +137,18 @@ def _capture(unit, path=()):
         )
     )
     return ((unit, pub),) + parents
+
+
+def _captured_closed(view):
+    """Read closure from the live frontier and the first COW birth snapshot."""
+    closed = set()
+    for unit, _ in view:
+        if unit.closed:
+            closed.add(unit.identity)
+        if unit.mode is HandleEnum.COW:
+            closed.update(unit.initial_parent_closed)
+            break
+    return frozenset(closed)
 
 
 def _project(unit, publications, path=()):

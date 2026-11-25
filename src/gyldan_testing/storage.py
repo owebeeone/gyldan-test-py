@@ -47,6 +47,7 @@ from .state import (
     _ABSENT,
     _DELETED,
     _capture,
+    _captured_closed,
     _Envelope,
     _frozen,
     _identity,
@@ -906,7 +907,13 @@ class _Handle(Handle):
             with owner.lock:
                 for handle in handles:
                     handle._check(mutable=True)
-                base = _merge_views(_capture(unit) for unit in units)
+                parent_views = tuple(_capture(unit) for unit in units)
+                base = _merge_views(parent_views)
+                captured_closed = frozenset()
+                if mode is HandleEnum.COW:
+                    captured_closed = frozenset().union(
+                        *(_captured_closed(view) for view in parent_views)
+                    )
                 identity = owner.allocate()
                 empty = _frozen({})
                 pub = _Publication(0, base, empty, empty, empty, empty)
@@ -917,6 +924,7 @@ class _Handle(Handle):
                     mode,
                     base,
                     _Envelope(pub, _frozen({0: pub})),
+                    initial_parent_closed=captured_closed,
                 )
                 registry = dict(owner.units)
                 registry[identity] = unit
