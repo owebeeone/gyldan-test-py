@@ -31,7 +31,7 @@ from gyldan_core.migrations import (
     TransactionOrigin,
     reject_migration_reentry,
 )
-from gyldan_core.values import _key, _text, _uuid
+from gyldan_core.values import _key, _text, _uuid, _validate_tree_layout
 
 from . import _migration_metadata as migration_metadata
 from .history import _append
@@ -885,8 +885,11 @@ class _Handle(Handle):
             )
         )
 
-    def create_handle(self, mode, *, parents=()):
+    def create_handle(self, mode, *, parents=(), bplus_node_size=8, radix_node_size=64):
         self._check(mutable=True)
+        _validate_tree_layout(bplus_node_size, radix_node_size)
+        if (bplus_node_size, radix_node_size) != (8, 64):
+            raise NotAllowed("storage_layout_unsupported")
         if self._tx is not None:
             raise NotAllowed("transaction_open")
         if not isinstance(mode, HandleEnum):
