@@ -967,10 +967,10 @@ class _Handle(Handle):
     def instances_of(self, concept_id):
         return self.find(concept_id, Condition.all_of())
 
-    def find(self, concept_id, condition):
+    def find(self, concept_id, condition, *, order=()):
         from .queries import _query
 
-        return _query(self, concept_id, condition)
+        return _query(self, concept_id, condition, order)
 
     def _evaluate_graph(self, selection, params):
         from .queries import _evaluate_graph

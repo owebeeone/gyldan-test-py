@@ -1,13 +1,16 @@
 """Readable scan evaluator and finite, owning schema descriptor graphs."""
 
 import math
+from functools import cmp_to_key
 from types import MappingProxyType
+from uuid import UUID
 
 from gyldan_core import (
     ROOT_CONCEPT_ID,
     ConceptDescriptor,
     Condition,
     NotAcceptable,
+    NotAllowed,
     NotThere,
     QueryCursor,
     QueryMetadata,
@@ -25,7 +28,7 @@ from gyldan_core import (
 from gyldan_core import (
     TestKind as TK,
 )
-from gyldan_core.query import _family
+from gyldan_core.query import _family, _query_order
 from gyldan_core.values import _uuid
 
 from ._migration_metadata import MIGRATION, heads
@@ -96,6 +99,75 @@ def _evaluate(condition, identity, view, tx):
     return value is not _ABSENT and _matches(value, condition.test)
 
 
+_ORDER_FAMILY = {T.NUMBER: "numeric", T.BIGINT: "numeric", T.STRING: "string",
+                 T.BOOLEAN: "boolean"}
+
+
+def _validate_ordered_condition(condition, definitions):
+    if condition.kind is not CK.LEAF:
+        for part in condition.children:
+            _validate_ordered_condition(part, definitions)
+        return
+    definition = definitions.get(condition.look.property_name)
+    if definition is None:
+        raise NotAcceptable("wrong_value_kind")
+    test = condition.test
+    bounds = (bound.value for bound in (test.lower, test.upper) if bound is not None)
+    if test.kind is TK.RANGE and definition.property_type is T.CONCEPT_INSTANCE:
+        raise NotAcceptable("unordered_condition_range")
+    if definition.property_type is not T.UNKNOWN and any(
+        value.property_type is not definition.property_type for value in (*test.values, *bounds)
+    ):
+        raise NotAcceptable("wrong_value_kind")
+
+
+def _order_fields(view, tx, concepts, order):
+    families = None
+    for concept in concepts:
+        definitions = _definitions(view, concept, tx)
+        current = []
+        for term in order:
+            definition = definitions.get(term.property_name)
+            if definition is None or definition.property_type not in _ORDER_FAMILY:
+                raise NotAcceptable("invalid_query_order")
+            shape = dict(definition.metadata).get("shape")
+            if shape is not None and shape.value != "scalar":
+                raise NotAcceptable("invalid_query_order")
+            current.append(_ORDER_FAMILY[definition.property_type])
+        if families is not None and families != current:
+            raise NotAcceptable("invalid_query_order")
+        families = current
+    return tuple(zip(order, families, strict=True))
+
+
+def _order_key(identity, view, tx, fields):
+    values = []
+    for term, family in fields:
+        value = _raw(view, _slot(identity, term.property_name, None), tx)
+        if value is _ABSENT or value.property_type is T.NULL or _nan(value):
+            values.append(None)
+        elif _family(value) == family:
+            values.append(value.value)
+        else:
+            raise NotAcceptable("invalid_query_order")
+    return values, UUID(identity).bytes
+
+
+def _order_comparator(fields):
+    def compare(left, right):
+        left_values, left_uuid = left
+        right_values, right_uuid = right
+        for (term, _), a, b in zip(fields, left_values, right_values, strict=True):
+            if a is None or b is None:
+                if (a is None) != (b is None):
+                    return -1 if (a is None) == (term.missing == "first") else 1
+            elif a != b:
+                return -1 if (a < b) != term.descending else 1
+        return (left_uuid > right_uuid) - (left_uuid < right_uuid)
+
+    return cmp_to_key(compare)
+
+
 def _descriptors(view, concepts):
     result = {}
     queue = list(concepts)
@@ -144,16 +216,38 @@ class _Cursor(QueryCursor):
 
 
 class _MigrationCursor(_Cursor):
-    def __init__(self, handle, capture, candidates, condition):
+    def __init__(self, handle, capture, candidates, condition, fields):
         super().__init__(handle, (), {})
         self._capture = capture
         self._candidates = candidates
         self._condition = condition
+        self._fields = fields
+        self._attempted = False
+        self._prepared = False
 
     def __iter__(self):
         self._handle._check()
         from .reading import _describe
 
+        if self._fields:
+            if not self._prepared:
+                if self._attempted:
+                    raise NotAllowed("invalid_cursor")
+                self._attempted = True
+                matches = []
+                for identity, actual in self._candidates:
+                    view, tx = self._capture.reader(identity)
+                    if _evaluate(self._condition, identity, view, tx):
+                        matches.append((_order_key(identity, view, tx, self._fields),
+                                        _Instance(self._handle, identity, actual),
+                                        _describe(view, self._capture.tx, identity)))
+                key = _order_comparator(self._fields)
+                matches.sort(key=lambda row: key(row[0]))
+                self._rows = tuple(row[1] for row in matches)
+                self._metadata = {row[1]._identity: row[2] for row in matches}
+                self._prepared = True
+            yield from self._rows
+            return
         for identity, actual in self._candidates:
             view, tx = self._capture.reader(identity)
             if _evaluate(self._condition, identity, view, tx):
@@ -161,12 +255,16 @@ class _MigrationCursor(_Cursor):
                 yield _Instance(self._handle, identity, actual)
 
 
-def _query(handle, concept, condition):
+def _query(handle, concept, condition, order=()):
     _uuid(concept)
     if not isinstance(condition, Condition):
         raise NotAcceptable("invalid_condition")
-    view, tx = handle._read()
+    order = _query_order(order)
+    capture = handle._read_capture() if order else None
+    view, tx = (capture.view, capture.tx) if capture is not None else handle._read()
     _require_concept(view, concept, tx)
+    if order:
+        _validate_ordered_condition(condition, _definitions(view, concept, tx))
     by_concept = {}
     for identity in _instances(view, tx):
         actual = _identity(view, identity, tx)
@@ -176,23 +274,28 @@ def _query(handle, concept, condition):
         candidate
         for candidate in by_concept.get(ROOT_CONCEPT_ID, ())
         if candidate != concept
-        and candidate in by_concept
+        and (order or candidate in by_concept)
         and _is_a(view, candidate, concept, tx)
     )
+    fields = _order_fields(view, tx, concepts, order) if order else ()
     if _identity(view, MIGRATION, tx) is not _ABSENT:
-        capture = handle._read_capture()
+        if capture is None:
+            capture = handle._read_capture()
         candidates = tuple(
             (identity, actual)
             for actual in concepts
             for identity in by_concept.get(actual, ())
         )
-        return _MigrationCursor(handle, capture, candidates, condition)
+        return _MigrationCursor(handle, capture, candidates, condition, fields)
     matches = tuple(
         (identity, actual)
         for actual in concepts
         for identity in by_concept.get(actual, ())
         if _evaluate(condition, identity, view, tx)
     )
+    if fields:
+        key = _order_comparator(fields)
+        matches = sorted(matches, key=lambda row: key(_order_key(row[0], view, tx, fields)))
     schema = view
     graph = _descriptors(schema, tuple(dict.fromkeys(actual for _, actual in matches)))
     query_view = QueryView(
