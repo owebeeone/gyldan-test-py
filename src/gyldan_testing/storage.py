@@ -885,10 +885,10 @@ class _Handle(Handle):
             )
         )
 
-    def create_handle(self, mode, *, parents=(), bplus_node_size=8, radix_node_size=64):
+    def create_handle(self, mode, *, parents=(), bplus_node_size=14, radix_node_size=32):
         self._check(mutable=True)
         _validate_tree_layout(bplus_node_size, radix_node_size)
-        if (bplus_node_size, radix_node_size) != (8, 64):
+        if (bplus_node_size, radix_node_size) != (14, 32):
             raise NotAllowed("storage_layout_unsupported")
         if self._tx is not None:
             raise NotAllowed("transaction_open")
