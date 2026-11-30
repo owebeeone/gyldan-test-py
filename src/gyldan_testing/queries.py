@@ -36,6 +36,7 @@ from .model import _Instance
 from .schema import (
     _definitions,
     _entries,
+    _entry_type,
     _get,
     _is_a,
     _parents,
@@ -122,34 +123,58 @@ def _validate_ordered_condition(condition, definitions):
 
 
 def _order_fields(view, tx, concepts, order):
-    families = None
+    types = None
     for concept in concepts:
         definitions = _definitions(view, concept, tx)
         current = []
         for term in order:
             definition = definitions.get(term.property_name)
-            if definition is None or definition.property_type not in _ORDER_FAMILY:
+            if definition is None:
                 raise NotAcceptable("invalid_query_order")
             shape = dict(definition.metadata).get("shape")
-            if shape is not None and shape.value != "scalar":
+            if shape is not None and shape.value not in ("scalar", "list"):
                 raise NotAcceptable("invalid_query_order")
-            current.append(_ORDER_FAMILY[definition.property_type])
-        if families is not None and families != current:
+            is_list = shape is not None and shape.value == "list"
+            try:
+                kind = _entry_type(definition) if is_list else definition.property_type
+                family = _ORDER_FAMILY[kind]
+            except (KeyError, ValueError) as error:
+                raise NotAcceptable("invalid_query_order") from error
+            current.append((family, is_list))
+        if types is not None and types != current:
             raise NotAcceptable("invalid_query_order")
-        families = current
-    return tuple(zip(order, families, strict=True))
+        types = current
+    return tuple(zip(order, types, strict=True))
+
+
+def _order_value(value, family):
+    if value is _ABSENT or value.property_type is T.NULL or _nan(value):
+        return None
+    if _family(value) != family:
+        raise NotAcceptable("invalid_query_order")
+    return value.value
+
+
+def _order_list(entries, family):
+    values = []
+    for key, entry in entries:
+        if type(key) is not int or key < 0:
+            raise NotAcceptable("invalid_query_order")
+        value = _order_value(entry, family)
+        if value is None:
+            return None
+        values.append((key, value))
+    return tuple(value for _, value in sorted(values)) if values else None
 
 
 def _order_key(identity, view, tx, fields):
     values = []
-    for term, family in fields:
-        value = _raw(view, _slot(identity, term.property_name, None), tx)
-        if value is _ABSENT or value.property_type is T.NULL or _nan(value):
-            values.append(None)
-        elif _family(value) == family:
-            values.append(value.value)
+    for term, (family, is_list) in fields:
+        if is_list:
+            value = _order_list(_entries(view, identity, term.property_name, tx), family)
         else:
-            raise NotAcceptable("invalid_query_order")
+            value = _order_value(_get(view, identity, term.property_name, tx), family)
+        values.append(value)
     return values, UUID(identity).bytes
 
 
