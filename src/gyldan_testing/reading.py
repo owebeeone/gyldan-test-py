@@ -13,6 +13,7 @@ from gyldan_core import (
 )
 
 from ._migration_metadata import heads
+from .map_order import ordered_entries
 from .queries import _descriptors
 from .schema import _definitions, _entries, _is_a, _slot
 from .state import _ABSENT, _identity, _migration_authority, _raw, _version
@@ -55,10 +56,15 @@ def _describe(view, tx, identity, graph=None):
     )
 
 
-def _reading(handle, identity, name, key, *, cached, entries, committed):
-    if type(entries) is not bool or type(committed) is not bool:
-        raise NotAcceptable("invalid_read_options")
+def _reading(handle, identity, name, key, *, cached, entries, entry_order, committed):
     selector = _slot(identity, name, key)
+    if (
+        type(entries) is not bool
+        or type(committed) is not bool
+        or entry_order not in ("canonical", "insertion")
+        or (entry_order == "insertion" and (not entries or selector.property_instance_id is not None))
+    ):
+        raise NotAcceptable("invalid_read_options")
     view, tx = handle._read()
     if committed and (tx is not None or handle._fixed is None):
         # A committed-only read may evaluate virtually under the committed
@@ -75,6 +81,7 @@ def _reading(handle, identity, name, key, *, cached, entries, committed):
             key,
             cached=cached,
             entries=entries,
+            entry_order=entry_order,
             committed=False,
         )
     view, tx = handle._read_record(identity)
@@ -87,6 +94,7 @@ def _reading(handle, identity, name, key, *, cached, entries, committed):
         and cached.key == QueryKey(key)
         and cached.view == token
         and (cached.entries is not None) == entries
+        and cached.entry_order == entry_order
     ):
         return cached
     actual = _identity(view, identity, tx)
@@ -97,16 +105,16 @@ def _reading(handle, identity, name, key, *, cached, entries, committed):
         raise NotAcceptable("undefined_property")
     value = _raw(view, selector, tx)
     value = None if value is _ABSENT else value
-    pairs = (
-        tuple(
+    pairs = None
+    if entry_order == "insertion":
+        pairs = ordered_entries(view, (identity, name), tx)
+    elif entries:
+        pairs = tuple(
             sorted(
                 ((QueryKey(k), v) for k, v in _entries(view, identity, name, tx)),
                 key=lambda pair: pair[0],
             )
         )
-        if entries
-        else None
-    )
     scalar = value if value is not None else definition.default
     references = {}
     roots = [actual]
@@ -148,4 +156,5 @@ def _reading(handle, identity, name, key, *, cached, entries, committed):
         None if reference is None else describe_reference(reference),
         pairs,
         MappingProxyType({k: describe_reference(v) for k, v in references.items()}),
+        entry_order,
     )

@@ -32,6 +32,10 @@ class _Publication:
     slots: object
     stores: object
     touches: object
+    positions: object = field(default_factory=dict)
+    high_water: object = field(default_factory=dict)
+    activations: object = field(default_factory=dict)
+    binding_links: object = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -66,6 +70,9 @@ class _Transaction:
     materialized: object = field(default_factory=dict)
     owned_writes: frozenset = frozenset()
     migration: object = None
+    positions: object = field(default_factory=dict)
+    high_water: object = field(default_factory=dict)
+    old_epoch_writes: object = field(default_factory=dict)
 
 
 def _migration_authority(view, tx):

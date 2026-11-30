@@ -147,16 +147,11 @@ def _fixture_uuid(number, *, counted=False):
 def _native_fixture_root(*, omit_attempts=()):
     ids = iter(
         _fixture_uuid(number, counted=True)
-        for number in range(1, 30)
+        for number in range(2, 30)  # Native bootstrap draws the first attempt ID.
         if number not in omit_attempts
     )
     storage = MemoryStorage(ids=lambda: next(ids), database_id=_fixture_uuid(500))
-    root = storage.get_handle("main")
-    # Match the native fixture's bootstrap coordinate without adding model data.
-    root.start_transaction()
-    root.set_store_property("fixture_seed", _number(1))
-    root.commit()
-    return root
+    return storage.get_handle("main")
 
 
 def test_admitted_assessment_evidence_matches_native_fixture():
@@ -873,7 +868,8 @@ def test_empty_overlay_binding_conflicts_and_cow_birth_view_is_retained():
         )
     )
     pinned = dict(prepared.versions)
-    assert pinned[root.get_version().layers[0].handle_uuid] == root.at(1).get_version()
+    parent_birth = cow_fixed.get_version().layers[-1]
+    assert pinned[parent_birth.handle_uuid] == root.at(parent_birth.change_number).get_version()
     result, rows = _check(cow, prepared)
     assert result.eligible
     assert rows[0].version == cow_fixed.get_version()

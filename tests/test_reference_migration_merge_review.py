@@ -1,7 +1,14 @@
 from dataclasses import replace
+from uuid import uuid4
 
 import pytest
-from gyldan_core import HandleEnum, NotAcceptable, NotThere, PropertyKey
+from gyldan_core import (
+    HandleEnum,
+    NotAcceptable,
+    NotThere,
+    PropertyDescriptor,
+    PropertyKey,
+)
 from gyldan_core import PropertyType as T
 from test_live_migration import _proposal, _split, _world, metadata, number
 from test_reference_migration_publication import (
@@ -71,6 +78,56 @@ def test_review_selected_in_place_output_takes_precedence_and_is_idempotent():
     assert root.get_keyed_property("migration_applied", f"{record}/{target}") == receipt
     assert child.get_version() == child_before and root.get_version() == merged
     assert child.get_instance(record).get_property("seconds") == number(181)
+
+
+def test_receiving_trial_reads_the_symbolic_order_of_a_detached_child_projection():
+    _, root, subject, (record, _), runner = _world()
+    canonical_projection = False
+
+    def project(old, new):
+        keys = ("a", "b") if canonical_projection else ("b", "a")
+        amount = old.get("seconds")
+        for key in keys:
+            new.set_map_replacement_member("numbers", amount, key)
+
+    def read_first(old, new):
+        new.set("first", metadata.text(old.ordered_map_keys("numbers")[0].value))
+        new.set("canonical", metadata.text(old.keys("numbers")[0].value))
+
+    runner.converters.update(Project=project, Read=read_first)
+    first_step = _proposal(root, subject, "project", add=(), drop=("seconds", "title"))
+    numbers = PropertyDescriptor(
+        str(uuid4()), "numbers", T.NUMBER, False, None,
+        metadata=(("shape", metadata.text("map")),),
+    )
+    first_step = replace(first_step, target_graph=(replace(first_step.target_graph[0], properties=(numbers,)),))
+    _publish(root, subject, first_step, ("seconds",), ("numbers",))
+    child = root.create_handle(HandleEnum.COW)
+    child.set_migration_runner(runner)
+    second_step = _proposal(root, subject, "read", add=())
+    scalars = tuple(PropertyDescriptor(str(uuid4()), name, T.STRING, False, None)
+                    for name in ("first", "canonical"))
+    second_step = replace(second_step, target_graph=(replace(
+        second_step.target_graph[0], properties=(numbers, *scalars)
+    ),))
+    _publish(root, subject, second_step, ("numbers",), ("first", "canonical"))
+    canonical_projection = True
+    root.start_transaction()
+    assert root.get_instance(record).get_property("first") == metadata.text("a")
+    root.commit()
+    canonical_projection = False
+
+    left = PropertyKey(record, "numbers", "a")
+    right = PropertyKey(record, "numbers", "b")
+    before = root.get_version()
+    with pytest.raises(NotAcceptable, match="migration_dependency_missing"):
+        child.merge_to_parent({right})
+    assert root.get_version() == before
+    merged = child.merge_to_parent({left, right})
+    assert merged == before.layers[0].change_number + 1
+    assert root.get_instance(record).get_property("first") == metadata.text("b")
+    assert root.get_instance(record).get_property("canonical") == metadata.text("a")
+    assert child.merge_to_parent({left, right}) == merged
 
 
 @pytest.mark.parametrize("carry", [False, True])

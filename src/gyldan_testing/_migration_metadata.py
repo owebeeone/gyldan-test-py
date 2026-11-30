@@ -595,7 +595,7 @@ def source_evidence(reads, path, owner, primary):
                 row.handle != owner
                 or row.step not in path
                 or row.side != "source"
-                or row.kind not in ("existence", "schema", "slot", "keys")
+                or row.kind not in ("existence", "schema", "slot", "keys", "ordered_keys")
                 or encode_read(row) != item
             ):
                 raise _invalid()

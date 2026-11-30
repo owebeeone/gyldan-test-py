@@ -289,7 +289,7 @@ def _bootstrap():
     slots = {}
 
     def put(identity, name, value, kind, key=None):
-        slots[_slot(identity, name, key)] = ((0, V(value, kind)),)
+        slots[_slot(identity, name, key)] = ((1, V(value, kind)),)
 
     for identity, name, python_name, owner in (
         (C, "concept", "Concept", "concept"),

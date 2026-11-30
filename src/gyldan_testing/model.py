@@ -234,6 +234,9 @@ class _Instance(ConceptInstance):
     def set_keyed_property(self, property_name, property_instance_id, value):
         self._handle._assign(self._identity, property_name, property_instance_id, value)
 
+    def move_map_entry_to_end(self, property_name, key, value):
+        self._handle._assign(self._identity, property_name, key, value, move=True)
+
     def remove_property(self, property_name):
         self._handle._remove(self._identity, property_name)
 

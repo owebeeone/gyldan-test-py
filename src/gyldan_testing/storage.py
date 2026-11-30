@@ -34,6 +34,7 @@ from gyldan_core.migrations import (
 from gyldan_core.values import _key, _text, _uuid, _validate_tree_layout
 
 from . import _migration_metadata as migration_metadata
+from . import map_order
 from .history import _append
 from .schema import (
     _bootstrap,
@@ -146,16 +147,21 @@ class MemoryStorage(StorageIf):
                     raise NotAllowed("read_only")
                 created, slots = _bootstrap()
                 identity = owner.database_uuid
+                positions, high_water = map_order.bootstrap(identity, slots)
+                empty = _frozen({})
+                unnumbered = _Publication(0, (), empty, empty, empty, empty)
                 pub = _Publication(
-                    0,
+                    1,
                     (),
                     _frozen(created),
                     _frozen(slots),
-                    _frozen({}),
-                    _frozen({i: (0,) for i in created}),
+                    empty,
+                    empty,
+                    positions,
+                    high_water,
                 )
                 unit = _Unit(
-                    identity, key, (), None, (), _Envelope(pub, _frozen({0: pub}))
+                    identity, key, (), None, (), _Envelope(pub, _frozen({0: unnumbered, 1: pub}))
                 )
                 handle = _Handle(self, unit)
                 units = dict(owner.units)
@@ -245,7 +251,7 @@ class _Handle(Handle):
     def _read_record(self, identity):
         return self._read_capture().reader(identity)
 
-    def _stage(self, *, created=None, edits=None, stores=None):
+    def _stage(self, *, created=None, edits=None, stores=None, move=None, track_positions=True):
         tx = self._writing()
         new_created = dict(tx.created)
         new_edits = dict(tx.edits)
@@ -260,7 +266,10 @@ class _Handle(Handle):
             stores=_frozen(new_stores),
             revision=tx.revision + 1,
         )
-        return candidate
+        return (
+            map_order.track(tx, candidate, edits, move=move)
+            if edits and track_positions else candidate
+        )
 
     @contextmanager
     def _atomic(self):
@@ -271,14 +280,18 @@ class _Handle(Handle):
             self._tx = before
             raise
 
-    def _assign(self, identity, name, key, value):
+    def _assign(self, identity, name, key, value, *, move=False):
+        from ._migration_publication import note_old_epoch
+
         tx = self._writing()
         slot = _slot(identity, name, key)
         migration_metadata.guard_slot(tx.base, tx, slot)
         self.ensure_migrated(identity)
         tx = self._writing()
         _validate_assignment(tx.base, slot, value, tx)
-        candidate = self._stage(edits={slot: value})
+        if move and slot.property_instance_id is None:
+            raise NotAcceptable("no_entry_key")
+        candidate = self._stage(edits={slot: value}, move=slot if move else None)
         if name in (
             "extends",
             "properties",
@@ -290,9 +303,11 @@ class _Handle(Handle):
             "validator",
         ):
             _validate_topology(tx.base, candidate)
-        self._tx = candidate
+        self._tx = note_old_epoch(candidate, slot)
 
     def _remove(self, identity, name, key=None):
+        from ._migration_publication import note_old_epoch
+
         tx = self._writing()
         slot = _slot(identity, name, key)
         migration_metadata.guard_slot(tx.base, tx, slot)
@@ -302,7 +317,7 @@ class _Handle(Handle):
             return
         candidate = self._stage(edits={slot: _DELETED})
         _validate_topology(tx.base, candidate)
-        self._tx = candidate
+        self._tx = note_old_epoch(candidate, slot)
 
     def get_id(self):
         self._check()
@@ -413,6 +428,7 @@ class _Handle(Handle):
         *,
         cached=None,
         entries=False,
+        entry_order="canonical",
         committed=False,
     ):
         from .reading import _reading
@@ -424,6 +440,7 @@ class _Handle(Handle):
             key,
             cached=cached,
             entries=entries,
+            entry_order=entry_order,
             committed=committed,
         )
 
@@ -589,8 +606,12 @@ class _Handle(Handle):
 
         tx = self._writing()
         try:
-            with guard_direct_schema(self, tx, held_units=held_units):
-                return self._commit()
+            with guard_direct_schema(self, tx, held_units=held_units) as schema_units:
+                staged_units = tx.migration.reserved if tx.migration is not None else ()
+                with map_order.reserve_frontier(
+                    self, tx, (*held_units, *schema_units, *staged_units)
+                ) as activation_scopes:
+                    return self._commit(activation_scopes)
         except OSError:
             # The memory backend has no natural I/O. A private fault fixture can
             # nevertheless exercise the shared failed-session contract here.
@@ -610,12 +631,12 @@ class _Handle(Handle):
                 self._finish(tx, TransactionOutcome(Status.NOT_COMMITTED))
             raise
 
-    def _commit(self):
-        from ._migration_live import refresh_receipts
+    def _commit(self, activation_scopes=()):
+        from ._migration_live import final_receipt_edits, refresh_receipts
         from ._migration_publication import verify
 
         active = self._writing()
-        tx = refresh_receipts(active)
+        tx = refresh_receipts(map_order.track_unplaced(active))
         if tx.migration is not None:
             verify(self, tx)
             if self._tx is not active:
@@ -626,7 +647,24 @@ class _Handle(Handle):
             if slot in tx.owned_writes:
                 return True
             before = _raw(tx.base, slot)
-            return before is not _ABSENT if value is _DELETED else before != value
+            if value is _DELETED:
+                return before is not _ABSENT
+            if before != value:
+                return True
+            if slot.property_instance_id is not None and map_order.shape(
+                map_order.definition(tx.base, map_order.collection(slot), tx)
+            ) == "map":
+                old = map_order.raw_position(tx.base, slot)
+                new = tx.positions.get(slot)
+                if (old is not None and new is not None and old.authored is None
+                    and new.incarnation == old.incarnation
+                    and new.authored == map_order.Placement(old.incarnation)
+                    and old.incarnation.origin != tx.base[0][0].identity
+                    and map_order.shape(map_order.definition(tx.base, map_order.collection(slot))) == "map"
+                ):
+                    return map_order.effective_position(tx.base, slot) != new.authored
+                return old != new
+            return False
 
         edits = {k: v for k, v in tx.edits.items() if changes_value(k, v)}
         stores = {
@@ -661,6 +699,7 @@ class _Handle(Handle):
             (*tx.created, *(slot.record_id for slot in edits))
         ):
             touches[identity] = touches.get(identity, ()) + (number,)
+        positions, high_water = map_order.publish(tx, edits)
         candidate = _Publication(
             number,
             tx.base[1:],
@@ -668,7 +707,19 @@ class _Handle(Handle):
             _frozen(slots),
             _frozen(store_history),
             _frozen(touches),
+            positions,
+            high_water,
+            pub.activations,
+            map_order.binding_links(tx.base, edits),
         )
+        if activation_scopes:
+            candidate = map_order.activate_publication(tx, candidate, activation_scopes)
+        if tx.materialized:
+            finalized = final_receipt_edits(tx, ((self._unit, candidate), *tx.base[1:]))
+            for slot, value in finalized.items():
+                if slot in edits:
+                    slots[slot] = _append(pub.slots.get(slot, ()), number, value)
+            candidate = replace(candidate, slots=_frozen(slots))
         history = dict(self._unit.envelope.history)
         history[number] = candidate
         envelope = _Envelope(candidate, _frozen(history))

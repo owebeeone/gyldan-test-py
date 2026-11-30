@@ -16,6 +16,7 @@ from gyldan_core import (
 from gyldan_core.migrations import encode_graph
 from gyldan_core.values import _text, _uuid
 
+from . import map_order
 from .history import _append
 from .queries import _descriptors
 from .schema import (
@@ -28,7 +29,7 @@ from .schema import (
     _validate_assignment,
     _validate_topology,
 )
-from .state import _ABSENT, _DELETED, _frozen, _identity, _instances, _version
+from .state import _ABSENT, _DELETED, _frozen, _identity, _instances, _project, _version
 
 _DEFINITION_METADATA = (
     "python_name",
@@ -247,6 +248,9 @@ def _apply_detached(view, owner, created, edits):
                 publication,
                 slots=_frozen(slots),
                 created=_frozen({**publication.created, **created}),
+                binding_links=map_order.binding_links(
+                    _project(owner, {layer.identity: old for layer, old in view}), edits
+                ),
             )
         result.append((unit, publication))
     return tuple(result)

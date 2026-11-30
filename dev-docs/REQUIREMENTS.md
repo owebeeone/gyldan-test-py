@@ -83,16 +83,34 @@ It has two jobs:
   database.
 - **TPY-15.** It holds a list or a map as a keyed property of single values,
   with keys of every kind, and refuses a list or a map given as one value.
-  An entry has no identity but its key: nothing matches entries that moved,
-  and nothing ranks them.
+  The tagged key identifies the slot. A live keyed entry has an incarnation.
+  A map resolves its effective placement from that incarnation, applicable
+  activation rows and the captured ordered-parent view. An ordinary value
+  update retains authored placement and repeat provenance. A map write that
+  adopts a later list entry keeps its effective raw-incarnation position and
+  absent recipe.
 - **TPY-16.** A child reads through to its parent one property at a time. A
   read of one property reads no other, and no instance is kept gathered. A
-  transaction records only the properties it changed, and one that changed
+  transaction records changes to value, presence or effective map placement,
+  and one that changed
   nothing takes no change number. A store property is kept with history
   under its transaction's change number and belongs to one handle. A value
   is checked against its property's type when the call is made. If a
   transaction edits schema that can govern assignments, commit checks surviving
   value writes against the final pending schema, even if the edit was restored.
+  Schema activation initializes existing entries before the new binding becomes
+  visible. The publisher captures and reserves every affected live overlay
+  scope, including shared descendants reached through multiple ordered parents.
+  The reservation applies even when the captured population is empty. The
+  same frontier is reserved for an existing detached definition changed to
+  map, since a live overlay can attach it. The plan respects COW boundaries
+  and shares the publisher's rank reservations with final slot effects in
+  the same immutable root. If lower schema changes would replace or lose
+  placements in a continuing map, the publisher captures the exact prior
+  positions and recipes of its surviving incarnations, along with the final
+  placements of new incarnations. Historical captures use only placement
+  evidence within their selected versions and preserve the existing
+  ordered-parent precedence.
 - **TPY-18.** An id is the text of a UUID, taken from the source of ids. The
   built-in concepts have the ids gyldan-core-py fixes.
 - **TPY-19.** It implements each call added to the interface of

@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass, replace
 from functools import partial
+from hashlib import sha256
 
 from gyldan_core import (
     MigrationFailed,
@@ -25,7 +26,8 @@ from gyldan_core.migrations import (
 )
 
 from . import _migration_metadata as metadata
-from ._migration_schema import _apply_detached, _graph, _same_binding
+from . import map_order
+from ._migration_schema import _apply_detached, _field, _graph, _same_binding
 from .migrations import (
     _Binding,
     _origin_slot,
@@ -119,7 +121,7 @@ def _observation_tx(tx):
     for attached in tx.materialized.values():
         for slot, effect in attached.materialized.writes.items():
             value = _DELETED if effect.value is None else effect.value
-            if edits.get(slot, _ABSENT) == value:
+            if edits.get(slot, _ABSENT) == value and tx.positions.get(slot) == attached.positions.get(slot):
                 edits.pop(slot, None)
     return replace(tx, edits=edits)
 
@@ -129,6 +131,7 @@ def _same_observations(view, before, after, result):
         return True
     before, after = _observation_tx(before), _observation_tx(after)
     records, schemas, slots, keys = {}, {result.actual}, set(result.writes), set()
+    ordered = set()
     for row in result.reads:
         if (
             row.record != result.record
@@ -149,8 +152,10 @@ def _same_observations(view, before, after, result):
             schemas.add(actual)
         elif row.kind == "slot":
             slots.add(_slot(row.record, row.property, row.key))
-        elif row.kind == "keys":
+        elif row.kind in ("keys", "ordered_keys"):
             keys.add((row.record, row.property))
+            if row.kind == "ordered_keys":
+                ordered.add((row.record, row.property))
 
     if any(
         _schema_identity(view, actual, before) != _schema_identity(view, actual, after)
@@ -165,6 +170,15 @@ def _same_observations(view, before, after, result):
             return False
         slots.update(_slot(record, name, key) for key in old)
 
+    def placements(address, tx):
+        if map_order.shape(map_order.definition(view, address, tx)) != "map":
+            return None
+        return tuple((key, placement) for key, _, placement in map_order.positioned_entries(view, address, tx))
+
+    for address in ordered:
+        if placements(address, before) != placements(address, after):
+            return False
+
     def observed(slot, pending):
         if pending is not None and slot in pending.edits:
             value = pending.edits[slot]
@@ -174,7 +188,11 @@ def _same_observations(view, before, after, result):
             value, origin = _origin_slot(view, slot)
         return encode_value(value), origin
 
-    return all(observed(slot, before) == observed(slot, after) for slot in slots)
+    return all(observed(slot, before) == observed(slot, after) for slot in slots) and all(
+        map_order.raw_position(view, slot, before) == map_order.raw_position(view, slot, after)
+        for slot in result.writes if slot.property_instance_id is not None
+        and map_order.shape(map_order.definition(view, map_order.collection(slot), before)) == "map"
+    )
 
 
 @dataclass(frozen=True)
@@ -197,6 +215,7 @@ class _Effect:
     definition: str
     value: object
     step: str
+    placement: object = None
 
 
 @dataclass(frozen=True)
@@ -215,6 +234,7 @@ class _Materialized:
     captured: object = None
     dependencies: frozenset = frozenset()
     terminal_step: str | None = None
+    map_outputs: frozenset = frozenset()
 
 
 @dataclass(frozen=True)
@@ -222,6 +242,7 @@ class _Attached:
     materialized: _Materialized
     receipt: str
     prefixes: tuple = ()
+    positions: object = None
 
 
 @dataclass(frozen=True)
@@ -498,28 +519,75 @@ def _typed_rows(reads):
     ]
 
 
-def _receipt_edits(owner_id, attached, tx):
+def _finish_placements(result, path, source, database, record, definitions, role):
+    positions = dict(result.positions)
+    step = path[-1].edge.identity
+    groups = {}
+    for slot, intent in positions.items():
+        if intent.step == step:
+            groups.setdefault(slot.property_name, []).append((slot, intent))
+    if not groups:
+        return positions
+    chain = []
+    for edge in path:
+        script = edge.edge.proposal.script
+        chain.append([
+            edge.edge.identity, edge.source.id, edge.target.id,
+            edge.source.digest.hex(), edge.target.digest.hex(),
+            sha256(script.runtime_manifest.encode()).hexdigest() if script else None,
+            script.source_digest.hex() if script else None,
+        ])
+    for name, members in groups.items():
+        members.sort(key=lambda member: member[1].sequence)
+        keys = [(encode_key(QueryKey(slot.property_instance_id)), intent.directive) for slot, intent in members]
+        group = canonical_digest([
+            "gyldan.map.placement_group.v1", "replacement" if name in result.replacements else "edits", keys,
+        ])
+        for index, (slot, intent) in enumerate(members):
+            recipe = canonical_digest([
+                "gyldan.map.placement_recipe.v2", database, role, source[0][0].identity,
+                record, chain, definitions[name].identity, name, group.hex(), keys[index][0], str(index),
+            ])
+            positions[slot] = replace(intent, recipe=recipe, member=index + 1)
+    return positions
+
+
+def _durable(position):
+    return ["durable", position.token.origin, str(position.token.rank)]
+
+
+def _receipt_edits(owner_id, attached, tx, *, final=None):
     materialized = attached.materialized
     identity = attached.receipt
-    writes = [
-        [
-            slot.record_id,
-            effect.definition,
-            slot.property_name,
+    view, pending = (tx.base, tx) if final is None else (final, None)
+    writes, witnesses, positioned = [], [], {}
+    for definition, name in sorted(materialized.map_outputs):
+        address = materialized.record, name
+        bound = map_order.definition(view, address, pending)
+        traversal = None
+        if map_order.shape(bound) == "map" and bound.identity == definition:
+            traversal = []
+            for key, _, placement in map_order.positioned_entries(view, address, pending):
+                slot = _slot(*address, key)
+                positioned[slot, definition] = placement
+                origin = (["layer", owner_id] if pending is not None and slot in pending.edits
+                          else _origin_slot(view, slot)[1])
+                traversal.append([encode_key(key), origin, _durable(placement)])
+        witnesses.append([materialized.record, definition, name, traversal])
+    for slot, effect in sorted(materialized.writes.items(), key=lambda pair: (
+        pair[0].record_id, pair[1].definition, pair[0].property_name,
+        QueryKey(pair[0].property_instance_id),
+    )):
+        value = _raw(view, slot, pending)
+        placement = positioned.get((slot, effect.definition))
+        writes.append([
+            slot.record_id, effect.definition, slot.property_name,
             encode_key(QueryKey(slot.property_instance_id)),
-            encode_value(None if tx.edits[slot] is _DELETED else tx.edits[slot]),
-            owner_id,
-        ]
-        for slot, effect in sorted(
-            materialized.writes.items(),
-            key=lambda pair: (
-                pair[0].record_id,
-                pair[1].definition,
-                pair[0].property_name,
-                QueryKey(pair[0].property_instance_id),
-            ),
-        )
-    ]
+            encode_value(None if value is _ABSENT else value), owner_id,
+            _durable(placement) if placement else None,
+            placement.recipe.hex() if placement and placement.recipe else None,
+        ])
+    writes = ["gyldan.migration.ordered_patch.v1", writes, witnesses]
     fields = {
         "format": metadata.text("gyldan.migration_applied.v1"),
         "owner_uuid": metadata.text(owner_id),
@@ -551,17 +619,29 @@ def refresh_receipts(tx):
     return replace(tx, edits=_frozen(edits))
 
 
-def _receipt_batch(handle, tx, materializations, prefixes=None):
+def final_receipt_edits(tx, view):
+    return {
+        slot: value
+        for attached in tx.materialized.values()
+        for slot, value in _receipt_edits(tx.base[0][0].identity, attached, tx, final=view).items()
+    }
+
+
+def _receipt_batch(handle, tx, materializations, prefixes=None, *, defer_positions=False):
     owner = handle._storage._session.owner
     created, edits, stores = dict(tx.created), dict(tx.edits), dict(tx.stores)
     applied = dict(tx.materialized)
     retained_writes = set(tx.owned_writes)
+    writes = {}
+    promoted = []
     for result in materializations:
         identity = owner.allocate()
         created[identity] = metadata.APPLIED
         for slot, effect in result.writes.items():
             edits[slot] = _DELETED if effect.value is None else effect.value
+            writes[slot] = edits[slot]
             retained_writes.add(slot)
+        promoted.extend(_movable(result))
         stores[metadata.receipt_store_key(result.record, result.target.id)] = (
             metadata.reference(identity)
         )
@@ -571,8 +651,7 @@ def _receipt_batch(handle, tx, materializations, prefixes=None):
             else ()
         )
         applied[result.record, result.target.id] = _Attached(result, identity, earlier)
-    return refresh_receipts(
-        replace(
+    candidate = replace(
             tx,
             created=_frozen(created),
             edits=_frozen(edits),
@@ -580,7 +659,26 @@ def _receipt_batch(handle, tx, materializations, prefixes=None):
             materialized=_frozen(applied),
             owned_writes=frozenset(retained_writes),
         )
-    )
+    if defer_positions:
+        return candidate
+    return placed_receipts(map_order.track(tx, candidate, writes, promoted=promoted))
+
+
+def placed_receipts(tx):
+    applied = dict(tx.materialized)
+    for key, attached in applied.items():
+        if attached.positions is None:
+            applied[key] = replace(attached, positions=_frozen({
+                slot: tx.positions.get(slot) for slot in attached.materialized.writes
+            }))
+    return refresh_receipts(replace(tx, materialized=_frozen(applied)))
+
+
+def _movable(result):
+    return [(slot, intent.recipe) for slot, intent in sorted(
+        ((slot, effect.placement) for slot, effect in result.writes.items() if effect.placement),
+        key=lambda member: member[1].sequence,
+    )]
 
 
 def stage_created(handle, tx, identity, actual):
@@ -610,11 +708,12 @@ def stage_created(handle, tx, identity, actual):
 class ReadCapture:
     """One committed ancestry and logical pending revision, shared across a read."""
 
-    def __init__(self, handle, view, tx, *, transient=False):
+    def __init__(self, handle, view, tx, *, transient=False, placement_role="local"):
         self.handle, self.view, self.tx = handle, view, tx
         self.authority = _migration_authority(view, tx)
         self.owner = handle._storage._session.owner
         self.runner = handle._migration_runner
+        self.placement_role = placement_role
         self.version = _version(view)
         self.attempt = tx.identity if tx is not None else None
         self.mode = (
@@ -661,19 +760,22 @@ class ReadCapture:
             raise NotAcceptable("migration_conflict")
         return physical
 
-    def _logical(self):
+    def _logical(self, *, positions=True):
         if not self.results:
             return self.tx
         original = self.tx or _Transaction(self.attempt, self.view)
-        edits = dict(original.edits)
+        writes = {}
+        promoted = []
         for result in self.results.values():
-            edits.update(
+            writes.update(
                 {
                     slot: _DELETED if effect.value is None else effect.value
                     for slot, effect in result.writes.items()
                 }
             )
-        return replace(original, edits=_frozen(edits))
+            promoted.extend(_movable(result))
+        candidate = replace(original, edits=_frozen({**original.edits, **writes}))
+        return map_order.track(original, candidate, writes, promoted=promoted) if positions else candidate
 
     def _pending_path(self, record, actual):
         if record in self.results or self.tx is not None and record in self.tx.created:
@@ -776,13 +878,13 @@ class ReadCapture:
         self.access(record)
         return self.view, self._logical()
 
-    def inspect(self, record, actual):
+    def inspect(self, record, actual, *, positions=True):
         path = self._pending_path(record, actual)
         if path:
             self._materialize(((record, actual, path),), attach=False)
-        return self._logical()
+        return self._logical(positions=positions)
 
-    def attach_inspected(self, tx, records):
+    def attach_inspected(self, tx, records, *, defer_positions=False):
         results = [self.results[record] for record in records if record in self.results]
         if not results:
             return tx
@@ -793,12 +895,12 @@ class ReadCapture:
             for dependency, _ in result.dependencies
         ):
             raise NotAcceptable("migration_dependency_missing")
-        return _receipt_batch(self.handle, tx, results, self._accepted_prefixes)
+        return _receipt_batch(self.handle, tx, results, self._accepted_prefixes, defer_positions=defer_positions)
 
-    def merge_trial(self, source, record, actual, path):
+    def merge_trial(self, source, record, actual, path, *, projection=None):
         self._batch, self._prefixes, self._dependencies = {}, {}, {}
         try:
-            result = self._run(record, actual, path, merge_source=source)
+            result = self._run(record, actual, path, merge_source=source, projected_source=projection)
             if any(dependency != record for dependency in self._dependencies):
                 raise NotAcceptable("migration_dependency_missing")
             return result
@@ -831,7 +933,7 @@ class ReadCapture:
         prefix = tuple((unit, unit.envelope.history[0]) for unit, _ in exact[:boundary])
         return prefix + exact[boundary:]
 
-    def _run(self, record, actual, path, *, prefix_only=False, merge_source=None):
+    def _run(self, record, actual, path, *, prefix_only=False, merge_source=None, projected_source=None):
         source = (
             _receiving_source(self.owner, self.view, path[0].source.anchor)
             if merge_source is None
@@ -842,6 +944,8 @@ class ReadCapture:
         if _identity(source, record) != actual:
             raise NotAcceptable("migration_dependency_missing")
         effects, evidence, retained = {}, [], []
+        carried = dict(projected_source or {})
+        map_outputs = set()
         dependencies = set()
         runtime = None
         for index, step in enumerate(path):
@@ -862,6 +966,7 @@ class ReadCapture:
                 evidence, retained = list(memo.reads), list(memo.retained)
                 dependencies = set(memo.dependencies)
                 runtime = memo.runtime
+                map_outputs.update(memo.map_outputs)
                 continue
             if selector in self._active:
                 raise NotAcceptable("migration_cycle")
@@ -878,9 +983,10 @@ class ReadCapture:
                 )
             old_defs = {prop.name: prop for prop in old_defs.properties}
             new_defs = {prop.name: prop for prop in new_defs.properties}
+            inputs = {**carried, **effects} if carried else effects
             previous = {
                 slot: _DELETED if effect.value is None else effect.value
-                for slot, effect in effects.items()
+                for slot, effect in inputs.items()
             }
             material = _apply_detached(source, source[0][0], {}, previous)
             # A newly created receiver can derive its binding through an
@@ -903,7 +1009,7 @@ class ReadCapture:
                 mode=self.mode,
                 transaction=self.attempt if self.mode is MigrationMode.LIVE else None,
                 evidence_version=self.version,
-                origins={slot: effect.step for slot, effect in effects.items()},
+                origins={slot: effect.step for slot, effect in inputs.items()},
                 resolve_target=partial(self._reference_at, dependencies=dependencies),
                 resolve_source=(
                     partial(
@@ -918,6 +1024,7 @@ class ReadCapture:
                 receiving_unit=self.view[0][0],
                 reference_view=reference_view,
                 source_capture=QueryView(source_version),
+                prior_positions={slot: effect.placement for slot, effect in inputs.items() if effect.placement},
             )
             self._active.add(selector)
             try:
@@ -954,14 +1061,30 @@ class ReadCapture:
                     old_defs.get(slot.property_name), new_defs.get(slot.property_name)
                 )
             }
+            positions = _finish_placements(
+                converted, path[:index + 1], source, self.owner.database_uuid, record, new_defs,
+                self.placement_role if merge_source is None else "import",
+            )
             effects.update(
                 {
                     slot: _Effect(
-                        new_defs[slot.property_name].identity, value, step.edge.identity
+                        new_defs[slot.property_name].identity, value, step.edge.identity,
+                        positions.get(slot),
                     )
                     for slot, value in converted.owned.items()
                 }
             )
+            carried = {
+                slot: effect for slot, effect in carried.items()
+                if slot not in effects and _same_binding(
+                    old_defs.get(slot.property_name), new_defs.get(slot.property_name)
+                )
+            }
+            proposal = step.edge.proposal
+            map_outputs.update((prop.identity, prop.name) for prop in new_defs.values()
+                if _field(prop, "shape") == "map" and ((proposal.script and (
+                    not proposal.output_definitions or prop.identity in proposal.output_definitions))
+                    or any(effect.definition == prop.identity for effect in effects.values())))
             evidence.extend(scan.reads)
             retained = [
                 row
@@ -992,6 +1115,7 @@ class ReadCapture:
                 captured=self.tx,
                 dependencies=frozenset(dependencies),
                 terminal_step=terminal_step,
+                map_outputs=frozenset(map_outputs),
             )
             self._prefixes[selector] = _Prefix(
                 memo, _frozen(converted.values), material
@@ -1072,6 +1196,8 @@ class ReadCapture:
                             slot: effect.step
                             for slot, effect in converted.writes.items()
                         },
+                        positions={slot: effect.placement for slot, effect in converted.writes.items()
+                                   if effect.placement},
                     )
             for slot, effect in converted.writes.items():
                 owned[slot] = effect.value
@@ -1109,6 +1235,9 @@ class ReadCapture:
             borrowed_origins=None
             if converted is None
             else {slot: effect.step for slot, effect in converted.writes.items()},
+            positions={} if converted is None else {
+                slot: effect.placement for slot, effect in converted.writes.items() if effect.placement
+            },
         )
 
     def _attach(self):

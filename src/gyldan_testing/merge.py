@@ -10,6 +10,7 @@ from gyldan_core import (
 )
 
 from . import _migration_merge as migration
+from . import map_order
 from .schema import (
     _definitions,
     _slot,
@@ -165,7 +166,15 @@ def _merge(child, keys, *, parent=None):
                 actual = created.get(slot.record_id, _ABSENT)
                 if migration.managed(view, tx.base, actual):
                     edits[slot] = _DELETED
-            candidate = parent._stage(created=created, edits=edits)
+            transferred = {}
+            for slot, value in edits.items():
+                address = map_order.collection(slot)
+                if (
+                    slot.property_instance_id is not None and value is not _DELETED
+                    and map_order.shape(map_order.definition(view, address)) == "map"
+                ):
+                    transferred[slot] = map_order.effective_position(view, slot)
+            candidate = parent._stage(created=created, edits=edits, track_positions=False)
             candidate = migration.project(
                 child,
                 parent,
@@ -175,6 +184,7 @@ def _merge(child, keys, *, parent=None):
                 acquired,
                 all_fields=keys is AllKeysEnum.ALL,
             )
+            candidate = map_order.track_unplaced(candidate, transferred)
             _validate_topology(tx.base, candidate)
             for slot, value in candidate.edits.items():
                 if value is not _DELETED:

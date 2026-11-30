@@ -14,11 +14,13 @@ from gyldan_core import (
 )
 
 from . import _migration_metadata as metadata
+from . import map_order
 from ._migration_live import (
     ReadCapture,
     _compatible_tail,
     _graph_binding,
     _receiving_source,
+    placed_receipts,
     stage_created,
 )
 from ._migration_schema import _apply_detached, _field, _same_binding
@@ -238,12 +240,13 @@ def _changes(step, definition):
 
 
 def _trial_writes(
-    capture, record, actual, source, path, definitions, selected, incompatible
+    capture, record, actual, source, path, definitions, selected, incompatible,
+    physical, projection,
 ):
     if not _compatible_source(source, path[0].source, record, actual):
         raise NotAcceptable("migration_conflict")
     _authorize(source, record, actual, path, definitions, selected, incompatible)
-    result = capture.merge_trial(source, record, actual, path)
+    result = capture.merge_trial(physical, record, actual, path, projection=projection)
     writes = {}
     final = _definitions(capture.view, actual, capture.tx)
     approved = frozenset(
@@ -258,7 +261,7 @@ def _trial_writes(
         ):
             raise NotAcceptable("migration_dependency_missing")
         writes[slot] = _DELETED if effect.value is None else effect.value
-    return writes
+    return writes, {slot: effect.placement for slot, effect in result.writes.items() if effect.placement}
 
 
 def _owned_input_route(
@@ -320,6 +323,7 @@ def _project_record(
     before = _definitions(source, actual)
     after = _definitions(target, actual, candidate)
     writes, incompatible = {}, set()
+    placements, transfers = {}, {}
     from_path, to_path = (
         child_capture._path_for(actual),
         _receiving_path(detached, actual),
@@ -388,6 +392,8 @@ def _project_record(
         direct.append((slot, historical))
     if mapped and _graph_binding(mapping_path[0].source, actual) is None:
         raise NotAcceptable("migration_dependency_missing")
+    physical = source
+    child_positions = {}
     if route is None and (
         mapped
         and from_path
@@ -397,14 +403,25 @@ def _project_record(
             for slot, _ in direct
         )
     ):
-        pending = child_capture.inspect(record, actual)
+        pending = child_capture.inspect(record, actual, positions=False)
         if pending is not None:
             source = _apply_detached(source, source[0][0], {}, pending.edits)
+            if record in child_capture.results:
+                child_positions = child_capture.results[record].writes
     for slot, historical in direct:
         value = _raw(mapping_source if historical else source, slot)
         writes[slot] = _DELETED if value is _ABSENT else value
+        effect = child_positions.get(slot) if not historical else None
+        if effect and effect.placement:
+            placements[slot] = effect.placement
+        elif value is not _ABSENT and slot.property_instance_id is not None:
+            origin = mapping_source if historical else physical
+            address = map_order.collection(slot)
+            if (map_order.shape(map_order.definition(origin, address)) == "map"
+                and _raw(origin, slot) is not _ABSENT):
+                transfers[slot] = map_order.effective_position(origin, slot)
     if mapped:
-        converted = _trial_writes(
+        converted, order = _trial_writes(
             detached,
             record,
             actual,
@@ -413,12 +430,43 @@ def _project_record(
             mapping_defs,
             selected,
             incompatible,
+            mapping_source if route else physical,
+            child_positions if route is None else {},
         )
         for slot, value in converted.items():
             if slot in writes and writes[slot] != value:
                 raise NotAcceptable("migration_conflict")
             writes[slot] = value
-    return writes
+        placements.update(order)
+        for slot in order:
+            transfers.pop(slot, None)
+    return writes, placements, transfers
+
+
+def _requested_positions(view, local, intents):
+    sequences = defaultdict(list)
+    for slot, intent in intents.items():
+        sequences[map_order.collection(slot)].append((slot, intent))
+    retained = {}
+    for address, sequence in sequences.items():
+        sequence.sort(key=lambda member: member[1].sequence)
+        last = None
+        for slot, intent in sequence:
+            incoming = local.writes.get(slot) if local is not None else None
+            if incoming is not None and incoming.placement is not None:
+                existing = incoming.placement
+                order, recipe = (True, existing.sequence), existing.recipe
+            elif (_raw(view, slot) is not _ABSENT and
+                  map_order.shape(map_order.definition(view, address)) == "map"):
+                existing = map_order.effective_position(view, slot)
+                order, recipe = (False, existing.token), existing.recipe
+            else:
+                order, recipe = None, None
+            if order is None or recipe != intent.recipe or last is not None and last >= order:
+                retained.update(sequence)
+                break
+            last = order
+    return retained
 
 
 def _prune_selected(created, edits, selected):
@@ -480,10 +528,11 @@ def project(child, parent, source, candidate, selected, held, *, all_fields):
         raise NotAcceptable("migration_conflict")
     _pin(child, parent, source, target, held)
 
-    child_capture = ReadCapture(child, source, None, transient=True)
+    child_capture = ReadCapture(child, source, None, transient=True, placement_role="import")
     detached = ReadCapture(parent, target, candidate, transient=True)
     receiver = ReadCapture(parent, target, tx)
     changed = set()
+    desired, transfer = {}, {}
     for record, raw in affected.items():
         actual = _identity(source, record)
         if actual is _ABSENT:
@@ -491,7 +540,7 @@ def project(child, parent, source, candidate, selected, held, *, all_fields):
         if not all_fields and any(slot.record_id == record for slot in selected):
             raw = raw.keys() & selected
         try:
-            projected = _project_record(
+            projected, placements, transfers = _project_record(
                 source,
                 record,
                 actual,
@@ -509,22 +558,58 @@ def project(child, parent, source, candidate, selected, held, *, all_fields):
                 for slot, value in projected.items()
                 if value is not _DELETED
             )
+            desired.update(placements)
+            transfer.update(transfers)
         elif projected:
-            logical = receiver.inspect(record, actual)
+            logical = receiver.inspect(record, actual, positions=False)
+            local = receiver.results.get(record)
+            moves = _requested_positions(target, local, placements)
             for slot, value in projected.items():
-                if _raw(target, slot, logical) != (
+                copied = transfers.get(slot)
+                existing = None
+                address = map_order.collection(slot)
+                local_effect = local.writes.get(slot) if local is not None else None
+                if (copied and _raw(target, slot) is not _ABSENT and
+                    map_order.shape(map_order.definition(target, address)) == "map" and
+                    not (local_effect is not None and local_effect.placement)):
+                    existing = map_order.effective_position(target, slot)
+                if slot in moves or copied and copied != existing or _raw(target, slot, logical) != (
                     _ABSENT if value is _DELETED else value
                 ):
                     edits[slot] = value
                     changed.add(record)
+                    if copied:
+                        transfer[slot] = copied
+            desired.update(moves)
 
     entries = candidate.created
     if not all_fields:
         entries, edits = _prune_selected(entries, edits, selected)
-    pending = receiver.attach_inspected(tx, sorted(changed))
-    candidate = parent._stage(created=entries, edits=edits)
+    pending = receiver.attach_inspected(tx, sorted(changed), defer_positions=True)
+    candidate = parent._stage(created=entries, edits=edits, track_positions=False)
     if pending is not tx:
         candidate = replace_with_baseline(candidate, pending)
+    ordered = []
+    for record in sorted(changed):
+        local = receiver.results.get(record)
+        if local is not None:
+            ordered.extend(sorted(
+                ((slot, effect.placement) for slot, effect in local.writes.items()
+                 if effect.placement and slot not in desired and slot not in transfer
+                 and candidate.edits.get(slot) is not _DELETED),
+                key=lambda member: member[1].sequence,
+            ))
+    ordered.extend(sorted(desired.items(), key=lambda member: member[1].sequence))
+    for slot in candidate.edits:
+        if slot not in transfer and slot not in desired and slot in edits and slot.record_id not in affected:
+            original = _raw(source, slot)
+            if (original is not _ABSENT and slot.property_instance_id is not None and
+                map_order.shape(map_order.definition(source, map_order.collection(slot))) == "map"):
+                transfer[slot] = map_order.effective_position(source, slot)
+    candidate = map_order.track(tx, candidate, candidate.edits, transferred=transfer,
+                                promoted=[(slot, intent.recipe) for slot, intent in ordered if slot in candidate.edits])
+    if pending is not tx:
+        candidate = placed_receipts(candidate)
     for slot, value in edits.items():
         if slot.record_id in affected:
             definition = _definitions(

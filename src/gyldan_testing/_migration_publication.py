@@ -10,6 +10,7 @@ from gyldan_core import (
     NotAcceptable,
     NotAllowed,
     NotThere,
+    QueryKey,
     SchemaChanged,
     WriterBusy,
 )
@@ -26,6 +27,7 @@ from gyldan_core.migrations import (
 from gyldan_core.values import _uuid
 
 from . import _migration_metadata as metadata
+from . import map_order
 from ._migration_schema import (
     _apply_detached,
     _fallback_conflicts,
@@ -56,6 +58,7 @@ class _Seal:
     reserved: tuple
     created: object
     edits: object
+    old_inputs: object
 
 
 def _stale():
@@ -214,13 +217,19 @@ def _observed_change(view, row, publishing, tx, keyed):
         return not _shadowed(view, origin, publishing) and (
             before != after or origin != ["layer", publishing.identity]
         )
-    if row.kind == "keys":
+    if row.kind in ("keys", "ordered_keys"):
+        if row._detached_ordered_binding:
+            return False
         for slot, value in keyed.get((row.record, row.property), ()):
+            if QueryKey(slot.property_instance_id) in row._private_ordered_keys:
+                continue
             before, origin = _origin_slot(view, slot)
             if not _shadowed(view, origin, publishing) and (
                 (before is None) != (value is _DELETED)
                 or before is not None
-                and origin != ["layer", publishing.identity]
+                and (origin != ["layer", publishing.identity] or (
+                    row.kind == "ordered_keys" and map_order.raw_position(view, slot) != tx.positions.get(slot)
+                ))
             ):
                 return True
         return False
@@ -436,7 +445,7 @@ def stage(handle, expected_attempt, prepared, assessment):
                 _validate_assignment(tx.base, slot, value, candidate)
         authority = _project(replace(candidate, created=created, edits=edits), prepared)
         seal = _Seal(
-            prepared, assessment, authority, reserved, _frozen(created), _frozen(edits)
+            prepared, assessment, authority, reserved, _frozen(created), _frozen(edits), tx
         )
         staged = replace(candidate, migration=seal)
         with owner.lock:
@@ -464,9 +473,29 @@ def verify(handle, tx):
     ) or any(tx.edits.get(slot) != value for slot, value in seal.edits.items()):
         raise SchemaChanged("schema_changed")
     try:
+        if tx.old_epoch_writes:
+            edits, positions = dict(seal.old_inputs.edits), dict(seal.old_inputs.positions)
+            for slot, (value, placement) in tx.old_epoch_writes.items():
+                edits[slot] = value
+                if placement is None:
+                    positions.pop(slot, None)
+                else:
+                    positions[slot] = placement
+            old = replace(seal.old_inputs, edits=_frozen(edits), positions=_frozen(positions))
+            _check_pending(old, seal.prepared, seal.assessment, handle._unit)
         _project(tx, seal.prepared)
-    except (NotAcceptable, NotThere) as error:
+    except (NotAcceptable, NotThere, NotAllowed) as error:
         raise SchemaChanged("schema_changed") from error
+
+
+def note_old_epoch(tx, slot):
+    if tx.migration is None:
+        return tx
+    subject = tx.migration.prepared.proposal.subject_concept
+    if _is_a(tx.base, _identity(tx.base, slot.record_id, tx), subject, tx):
+        return tx
+    edits = {**tx.old_epoch_writes, slot: (tx.edits[slot], tx.positions.get(slot))}
+    return replace(tx, old_epoch_writes=_frozen(edits))
 
 
 def _protected_changes(tx, views):
@@ -558,7 +587,7 @@ def guard_direct_schema(handle, tx, *, held_units=()):
             for slot in tx.edits
         )
     ):
-        yield
+        yield ()
         return
 
     owner = handle._storage._session.owner
@@ -571,12 +600,12 @@ def guard_direct_schema(handle, tx, *, held_units=()):
     except (NotAcceptable, NotThere):
         guarded = True
     if not guarded:
-        yield
+        yield ()
         return
 
     with _reserve(
         handle, transfer=False, include_retained=False, held_units=held_units
-    ):
+    ) as (reserved, _):
         with owner.lock:
             base, views = _capture_views(handle, include_retained=False)
         if _version(base) != _version(tx.base):
@@ -589,4 +618,4 @@ def guard_direct_schema(handle, tx, *, held_units=()):
             if error.reason == "migration_conflict":
                 raise
             raise SchemaChanged("schema_changed") from error
-        yield
+        yield reserved

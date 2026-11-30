@@ -49,6 +49,7 @@ from gyldan_core.migrations import (
 )
 from gyldan_core.values import _text, _uuid
 
+from . import map_order
 from ._migration_schema import (
     _affected_concepts,
     _apply_detached,
@@ -536,6 +537,18 @@ class _Result:
     issues: tuple = ()
     borrowed_view: tuple | None = None
     borrowed_origins: object = None
+    positions: dict = field(default_factory=dict)
+    replacements: set = field(default_factory=set)
+
+
+@dataclass(frozen=True)
+class _MapIntent:
+    step: str
+    directive: str
+    ordinal: int
+    sequence: int
+    recipe: bytes | None = None
+    member: int = 0
 
 
 class _Record:
@@ -570,7 +583,8 @@ class _Record:
             raise NotAllowed("migration_context_ended")
 
     def _evidence(
-        self, kind, payload, name="", key=_UNKEYED, definition=None, *, record=None
+        self, kind, payload, name="", key=_UNKEYED, definition=None, *, record=None,
+        private_ordered_keys=frozenset(), detached_ordered_binding=False,
     ):
         self._scan.reads.append(
             MigrationReadEvidence(
@@ -584,6 +598,8 @@ class _Record:
                 self._scan.prepared._migration,
                 self._side,
                 read_digest(kind, payload),
+                private_ordered_keys,
+                detached_ordered_binding,
             )
         )
 
@@ -691,6 +707,66 @@ class _Record:
         self._check_input(name)
         return self._read_keys(name)
 
+    def _placement_intent(self, slot):
+        if self._result is not None and slot in self._result.owned:
+            return self._result.positions.get(slot)
+        if self._side == "target" and not self._copied(slot.property_name):
+            return None
+        return self._scan.prior_positions.get(slot)
+
+    def ordered_map_keys(self, property):
+        self._check()
+        name = _text(property, nonempty=True)
+        self._check_input(name)
+        definition = self._properties.get(name)
+        if definition is None or _field(definition, "shape") != "map":
+            raise NotAcceptable("wrong_value_kind")
+        if self._result is None:
+            keys = [QueryKey(key) for key, _ in _entries(self._view, self._id, name)]
+        else:
+            keys = [QueryKey(slot.property_instance_id) for slot in self._result.values
+                    if slot.property_name == name and slot.property_instance_id is not None]
+        view, pending = self._view, None
+        if self._result is not None and self._result.borrowed_view is not None:
+            view, pending = self._result.borrowed_view
+        entries = []
+        for key in keys:
+            slot = _slot(self._id, name, key)
+            intent = self._placement_intent(slot)
+            durable = None if intent else map_order.effective_position(view, slot, pending).token
+            entries.append((key, intent, durable))
+        entries.sort(key=lambda row: (True, row[1].sequence) if row[1] else (False, row[2]))
+        prefix = canonical_digest([
+            "gyldan.map.placement_trace_prefix.v1", self._scan.prepared._migration,
+            self._side, self._scan.source_capture.version.layers[0].handle_uuid,
+            self._id, definition.identity, name,
+            [[encode_key(key), intent.directive if intent and intent.recipe is None else "retain",
+              str(intent.ordinal) if intent and intent.recipe is None else None] for key, intent, _ in entries],
+        ])
+        self._evidence(
+            "ordered_keys",
+            [encode_definition(definition), [
+                [encode_key(key), self._slot(name, key)[1],
+                 ["durable", durable.origin, str(durable.rank)] if durable else
+                 ["provisional", (intent.recipe or prefix).hex(),
+                  str(intent.member if intent.recipe else index)]]
+                for index, (key, intent, durable) in enumerate(entries, 1)
+            ]],
+            name, definition=definition,
+            private_ordered_keys=frozenset(
+                QueryKey(slot.property_instance_id)
+                for slot in (*self._scan.prior_positions, *(self._result.owned if self._result else ()))
+                if slot.record_id == self._id and slot.property_name == name
+                and slot.property_instance_id is not None and (
+                    self._placement_intent(slot) or self._result is not None
+                    and slot in self._result.owned and self._result.owned[slot] is None
+                )
+            ),
+            detached_ordered_binding=self._side == "target" and self._result is not None
+            and self._result.borrowed_view is None and not self._copied(name),
+        )
+        return tuple(key for key, _, _ in entries)
+
     def _read_keys(self, name, *, raw=False):
         definition = self._properties.get(name)
         if definition is None and not raw:
@@ -746,7 +822,7 @@ class _Record:
 
 
 class _Target(_Record):
-    def _assignment(self, name, key, value):
+    def _assignment(self, name, key, value, *, replacement=False):
         self._check()
         selector = _slot(self._id, name, key)
         key = QueryKey(selector.property_instance_id)
@@ -756,12 +832,29 @@ class _Target(_Record):
         try:
             if definition_id is None or outputs and definition_id not in outputs:
                 raise NotAcceptable("invalid_migration_result")
+            if replacement and _field(definition, "shape") != "map":
+                raise NotAcceptable("invalid_migration_result")
             if value is None:
                 _slot_shape(definition, key)
             else:
                 self._scan.validate_value(self, definition, key, value)
         except NotAcceptable as error:
             raise _AssignmentError(error.reason, name, key, definition_id) from error
+        intent = self._placement_intent(selector) if value is not None else None
+        if value is not None and _field(definition, "shape") == "map" and (
+            replacement or selector not in self._result.values
+        ):
+            if replacement:
+                self._result.replacements.add(name)
+            old = self._result.owned
+            directive = "member" if replacement else "move" if selector in old and old[selector] is None else "insert"
+            self._scan.ordinal += 1
+            intent = _MapIntent(self._scan.prepared._migration, directive, self._scan.ordinal,
+                                self._scan.sequence + self._scan.ordinal)
+        if intent is None:
+            self._result.positions.pop(selector, None)
+        else:
+            self._result.positions[selector] = intent
         self._result.owned[selector] = value
         if value is None:
             self._result.values.pop(selector, None)
@@ -776,6 +869,12 @@ class _Target(_Record):
 
     def remove(self, property, key=None):
         self._assignment(property, key, None)
+
+    def set_map_replacement_member(self, property, value, key):
+        self._check()
+        if not isinstance(value, V):
+            raise NotAcceptable("invalid_migration_result")
+        self._assignment(property, key, value, replacement=True)
 
 
 @dataclass
@@ -799,6 +898,7 @@ class _Scan:
         reference_view=None,
         baseline=None,
         source_capture=None,
+        prior_positions=None,
     ):
         self.prepared = prepared
         self.binding = binding
@@ -813,6 +913,9 @@ class _Scan:
         self.reference_view = reference_view or (binding.target, None)
         self.source_capture = source_capture or QueryView(binding.source_schema.anchor)
         self.baseline = baseline
+        self.prior_positions = prior_positions or {}
+        self.ordinal = 0
+        self.sequence = max((intent.sequence for intent in self.prior_positions.values()), default=0)
         self._baseline_observed = set()
         self.affected = (
             frozenset()
@@ -856,6 +959,7 @@ class _Scan:
         if logical is None:
             return self._trial(identity, actual)
         before, origins, references = self.binding, self.origins, self.reference_view
+        prior_positions, sequence = self.prior_positions, self.sequence
         base = self._base_binding
         try:
             self.binding = replace(
@@ -870,6 +974,11 @@ class _Scan:
                 for result in self.baseline.results.values()
                 for slot, effect in result.writes.items()
             }
+            self.prior_positions = {
+                slot: effect.placement for result in self.baseline.results.values()
+                for slot, effect in result.writes.items() if effect.placement
+            }
+            self.sequence = max((intent.sequence for intent in self.prior_positions.values()), default=0)
             self.reference_view = self.binding.target, None
             for key, result in self.baseline.results.items():
                 if key not in self._baseline_observed:
@@ -891,6 +1000,7 @@ class _Scan:
                 origins,
                 references,
             )
+            self.prior_positions, self.sequence = prior_positions, sequence
 
     def _trial(self, identity, actual):
         result = _Result({}, {})
