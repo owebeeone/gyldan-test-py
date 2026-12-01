@@ -22,6 +22,7 @@ from .queries import _descriptors
 from .schema import (
     _definition,
     _definitions,
+    _entry_type,
     _is_a,
     _own_definitions,
     _parents,
@@ -60,18 +61,6 @@ def _same_binding(left, right):
             )
         )
     )
-
-
-def _entry_type(definition):
-    shape = _field(definition, "shape")
-    if definition.property_type is not PropertyType.UNKNOWN or shape not in (
-        "list",
-        "map",
-    ):
-        return definition.property_type
-    field = "element_type" if shape == "list" else "value_type"
-    declared = _field(definition, field)
-    return PropertyType.UNKNOWN if declared is None else PropertyType(declared)
 
 
 def _validate_migration_definition(definition):

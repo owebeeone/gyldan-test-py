@@ -40,6 +40,16 @@ def _get(view, identity, name, tx=None):
     return _raw(view, _slot(identity, name), tx)
 
 
+def _entry_type(definition):
+    metadata = dict(definition.metadata)
+    shape = metadata.get("shape")
+    if definition.property_type is not T.UNKNOWN or shape is None:
+        return definition.property_type
+    field = {"list": "element_type", "map": "value_type"}.get(shape.value)
+    declared = metadata.get(field)
+    return T.UNKNOWN if declared is None else T(declared.value)
+
+
 def _entries(view, identity, name, tx=None):
     for slot in _slots(view, tx):
         if (
