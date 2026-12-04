@@ -30,6 +30,7 @@ from . import map_order
 from ._migration_schema import (
     _apply_detached,
     _binding_candidates,
+    _describe_fallback_binding,
     _fallback_conflicts,
     _field,
     _graph,
@@ -544,17 +545,6 @@ def _edits_fallback_binding(tx):
     return False
 
 
-def _describe_fallback_binding(definition):
-    details = [
-        f"type={definition.property_type.value}",
-        f"shape={_field(definition, 'shape') or 'unspecified'}",
-    ]
-    for name in ("element_type", "value_type", "target_concept"):
-        if (value := _field(definition, name)) is not None:
-            details.append(f"{name}={value}")
-    return f"{definition.identity} ({', '.join(details)})"
-
-
 def _check_ordinary_fallback(tx, views):
     needs_authority = False
     for source, target in _projected_direct_views(tx, views):
@@ -564,7 +554,16 @@ def _check_ordinary_fallback(tx, views):
         for concept in sorted(_instances(target)):
             if _identity(target, concept) != ROOT_CONCEPT_ID:
                 continue
-            after = _binding_candidates(target, concept)
+            try:
+                after = _binding_candidates(target, concept)
+            except NotAcceptable as error:
+                if error.reason != "concept_cycle":
+                    raise
+                raise NotAcceptable(
+                    "migration_conflict",
+                    f"migration_conflict: inheritance cycle for concept {concept} "
+                    f"in prospective receiver {target.unit.identity}",
+                ) from error
             before = (
                 _binding_candidates(source, concept)
                 if _identity(source, concept) == ROOT_CONCEPT_ID else {}

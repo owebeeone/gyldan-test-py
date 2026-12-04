@@ -25,7 +25,8 @@ retain their kinds, and a wrapped no-key selector retains scalar semantics.
   their starting capture. COW links retain their creation-time captures and
   overlay links follow live ancestry between operations. Only the first parent
   lists the child. Outside the receiver's local writes, slot reads select the
-  causally maximal write and use ordered links to break ties.
+  causally maximal write and use ordered links to break ties. Version encoding
+  constructs one memoized capture DAG without intermediate ancestor versions.
 - Private changed-slot staging, tombstones, rollback, no-change commits and
   preparation-before-publication. Store properties are unit-local and historical.
 - UUID identities, injectable deterministic ID generation, shared built-in
@@ -33,7 +34,10 @@ retain their kinds, and a wrapped no-key selector retains scalar semantics.
   locks coordinate view capture/publication, not whole application transactions.
 - Schema stored as ordinary properties, inherited definitions with diamond
   deduplication, cycle/conflict checks, shared definition revision, required/default
-  reads and atomic builders/helpers.
+  reads and atomic builders/helpers. Multi-parent birth checks the combined
+  effective concept ancestry before registry installation, including all-COW
+  direct links, and reports `concept_cycle` on refusal. Single-parent birth
+  retains its existing validation scope.
 - Full and selected child-to-parent merge with recursive creation/reference
   dependencies, retained IDs and one atomic destination commit. A child with
   several parents requires an explicit direct destination. Selected merges can
@@ -41,7 +45,9 @@ retain their kinds, and a wrapped no-key selector retains scalar semantics.
   records the captured source as causal evidence.
 - Selected-layer history is bounded by the branch occurrence. Effective history
   replays source changes at captured birth and transaction boundaries and retains
-  its reconstruction in immutable receiver-bound entries.
+  its reconstruction in immutable receiver-bound entries. Integer and exact
+  version reopening both enforce that retained capture's ancestry cutoff;
+  a reconstruction before real birth cannot reopen a newer birth at change zero.
 - Scan evaluation of the Core Py condition tree, exact integer/real comparisons,
   NaN nonmatches, distinct absence/null/null-reference, typed keyed selectors and
   owned recursive schema metadata. Predicates see staged values; class metadata

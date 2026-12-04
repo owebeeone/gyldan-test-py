@@ -214,6 +214,26 @@ def _definitions(view, concept, tx=None, path=()):
     return result
 
 
+def _check_birth_acyclic(view):
+    """Check the effective ancestry formed by combining direct parents."""
+    active, complete = set(), set()
+
+    def visit(concept):
+        if concept in active:
+            raise NotAcceptable("concept_cycle")
+        if concept in complete:
+            return
+        active.add(concept)
+        for parent in _parents(view, concept):
+            visit(parent)
+        active.remove(concept)
+        complete.add(concept)
+
+    for concept in _instances(view):
+        if _identity(view, concept) == C:
+            visit(concept)
+
+
 def _validate_topology(view, tx):
     for owner, name, definition in (
         (C, "name", _NAME_DEFINITION_ID),

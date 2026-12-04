@@ -64,6 +64,17 @@ def _same_binding(left, right):
     )
 
 
+def _describe_fallback_binding(definition):
+    details = [
+        f"type={definition.property_type.value}",
+        f"shape={_field(definition, 'shape') or 'unspecified'}",
+    ]
+    for name in ("element_type", "value_type", "target_concept"):
+        if (value := _field(definition, name)) is not None:
+            details.append(f"{name}={value}")
+    return f"{definition.identity} ({', '.join(details)})"
+
+
 def _validate_migration_definition(definition):
     kind = definition.property_type
     shape = _field(definition, "shape")
@@ -439,6 +450,7 @@ def _check_birth_bindings(view):
                     if current is not None and not _same_binding(current, inherited):
                         raise NotAcceptable(
                             "migration_conflict",
-                            f"migration_conflict: {' -> '.join(path)}: {concept}.{name} selects {current.identity}; "
-                            f"live fallback supplies {inherited.identity}",
+                            f"migration_conflict: {' -> '.join(path)}: {concept}.{name} selects "
+                            f"{_describe_fallback_binding(current)}; live fallback supplies "
+                            f"{_describe_fallback_binding(inherited)}",
                         )

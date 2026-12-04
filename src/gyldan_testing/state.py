@@ -10,9 +10,11 @@ from types import MappingProxyType
 from uuid import UUID
 
 from gyldan_core import (
+    CaptureGraph,
+    CaptureLink,
+    CaptureNode,
     DatabaseIdentity,
     HandleEnum,
-    LayerChange,
     NotAcceptable,
     NotThere,
     Version,
@@ -91,10 +93,24 @@ class _View:
 
     @cached_property
     def version(self):
-        return Version.compose(
-            LayerChange(self.unit.identity, self.publication.number),
-            tuple((mode, parent.version) for mode, parent in self.links),
-        )
+        # Build the whole DAG once. Composing every intermediate Version copies
+        # each shared ancestor graph again at every level of a diamond chain.
+        resolved, canonical, nodes = {}, {}, []
+
+        def visit(view):
+            address = id(view)
+            if address not in resolved:
+                links = tuple((int(mode is HandleEnum.COW), visit(parent))
+                              for mode, parent in view.links)
+                key = UUID(view.unit.identity).bytes, view.publication.number, links
+                if key not in canonical:
+                    canonical[key] = len(nodes)
+                    nodes.append(CaptureNode(key[0], key[1], [CaptureLink(*edge) for edge in links]))
+                resolved[address] = canonical[key]
+            return resolved[address]
+
+        visit(self)
+        return Version(CaptureGraph(nodes))
 
     @cached_property
     def subviews(self):

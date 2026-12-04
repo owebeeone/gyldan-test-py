@@ -14,6 +14,7 @@ from gyldan_core import (
 from gyldan_core.conformance.cases import _world
 from gyldan_core.conformance.layer_cases import LayerCases
 from gyldan_testing import MemoryStorage
+from gyldan_testing import state as reference_state
 
 
 class TestMemoryLayers(LayerCases):
@@ -41,12 +42,13 @@ def test_secondary_live_binding_is_checked_at_publication_and_birth():
     # without affecting either parent's publications or child order.
     other = root.create_handle(HandleEnum.OVERLAY)
     other.start_transaction()
-    independent = other.get_instance(concept).define_property("sample", PropertyType.STRING, False)
+    independent = other.get_instance(concept).define_property("sample", PropertyType.NUMBER, False)
     other.commit()
     before_children = tuple(text.iterator())
     with pytest.raises(NotAcceptable, match="migration_conflict") as birth:
         text.create_handle(links=((text, HandleEnum.OVERLAY), (other, HandleEnum.OVERLAY)))
     assert text_definition in str(birth.value) and independent in str(birth.value)
+    assert all(part in str(birth.value) for part in ("type=string", "type=number", other.get_id()))
     assert tuple(text.iterator()) == before_children
     frozen = text.create_handle(links=((text, HandleEnum.OVERLAY), (other, HandleEnum.COW)))
     assert tuple(other.iterator()) == (other,)
@@ -119,7 +121,112 @@ def test_repeated_diamond_has_one_subview_per_handle_at_stable_heads():
     view, _ = receiver._read()
     assert len(view.subviews) == 62
     assert sum(len(node.links) for node in view.subviews) == 120
-    assert len(view.version.graph.nodes) == len(view.subviews)
+    expansions, link_visits = [], []
+
+    def observe_links(node, name):
+        value = object.__getattribute__(node, name)
+        if name == "links":
+            expansions.append(id(node))
+            link_visits.extend(value)
+        return value
+
+    with (
+        patch.object(reference_state._View, "__getattribute__", observe_links),
+        patch.object(reference_state, "CaptureNode", wraps=reference_state.CaptureNode) as nodes,
+        patch.object(reference_state, "CaptureLink", wraps=reference_state.CaptureLink) as links,
+        patch.object(reference_state.Version, "compose", side_effect=AssertionError("intermediate Version")),
+    ):
+        version = receiver.get_version()
+    assert len(version.graph.nodes) == 62
+    assert len(expansions) == len(set(expansions)) == 62
+    assert len(link_visits) == 120
+    assert nodes.call_count == 62
+    assert links.call_count == 120
+    assert view.version is view.version
+
+
+@pytest.mark.parametrize("first_mode", tuple(HandleEnum))
+@pytest.mark.parametrize("second_mode", tuple(HandleEnum))
+def test_multi_parent_birth_checks_combined_concept_ancestry_before_install(first_mode, second_mode):
+    store, root, first_concept, _ = _world(MemoryStorage)
+    root.start_transaction()
+    second_concept = root.get_concept("concept").get_concept_builder("Other").build()
+    third_concept = root.get_concept("concept").get_concept_builder("Third").build()
+    root.commit()
+    first = root.create_handle(HandleEnum.OVERLAY)
+    second = root.create_handle(HandleEnum.OVERLAY)
+
+    def extend(handle, child, parent):
+        handle.start_transaction()
+        handle.get_instance(child).set_keyed_property(
+            "extends", parent, PropertyValue(parent, PropertyType.CONCEPT_INSTANCE)
+        )
+        handle.commit()
+
+    extend(first, first_concept, second_concept)
+    extend(second, second_concept, first_concept)
+    before = first.get_version(), second.get_version()
+    registry = dict(store._session.owner.units)
+    handles = dict(store._session.handles)
+    children = tuple(first.iterator()), tuple(second.iterator())
+    with pytest.raises(NotAcceptable) as refused:
+        first.create_handle(links=((first, first_mode), (second, second_mode)))
+    assert refused.value.reason == "concept_cycle"
+    assert (first.get_version(), second.get_version()) == before
+    assert store._session.owner.units == registry
+    assert store._session.handles == handles
+    assert (tuple(first.iterator()), tuple(second.iterator())) == children
+
+    # The same modes admit a combined acyclic graph, and failure released all
+    # direct-parent writer guards.
+    second.start_transaction()
+    second.get_instance(second_concept).remove_keyed_property("extends", first_concept)
+    second.get_instance(second_concept).set_keyed_property(
+        "extends", third_concept, PropertyValue(third_concept, PropertyType.CONCEPT_INSTANCE)
+    )
+    second.commit()
+    admitted = first.create_handle(links=((first, first_mode), (second, second_mode)))
+    assert admitted.get_parent_ids() == (first.get_id(), second.get_id())
+    assert admitted.schema(first_concept)
+
+
+def test_single_parent_birth_keeps_existing_validation_scope():
+    _, root, _, _ = _world(MemoryStorage)
+    with patch("gyldan_testing.schema._check_birth_acyclic", side_effect=AssertionError("multi-parent only")):
+        assert root.create_handle(HandleEnum.OVERLAY)
+        assert root.create_handle(HandleEnum.COW)
+
+
+@pytest.mark.parametrize("mode", tuple(HandleEnum))
+def test_prebirth_history_state_cannot_reopen_a_newer_birth(mode):
+    _, root, _, record = _world(MemoryStorage)
+    one, two, three = (PropertyValue(n, PropertyType.NUMBER) for n in (1, 2, 3))
+    root.start_transaction()
+    root.get_instance(record).set_property("value", one)
+    root.commit()
+    root.start_transaction()
+    root.get_instance(record).set_property("value", two)
+    root.commit()
+    receiver = root.create_handle(mode)
+    cursor = receiver.property_history(PropertyKey(record, "value", None))
+    assert cursor.previous()
+    entry = cursor.current()
+    assert entry.state.get_instance(record).get_property("value") == one
+    ancestor = entry.state.ancestor(entry.source.handle_uuid)
+    assert ancestor.get_version().layers[0] == entry.source
+    with pytest.raises(NotThere, match="change"):
+        entry.state.at(0)
+    assert receiver.at(0).get_instance(record).get_property("value") == two
+    with pytest.raises(NotThere, match="version"):
+        entry.state.at(receiver.get_version())
+    with pytest.raises(NotThere, match="change"):
+        ancestor.at(root.get_version().layers[0].change_number)
+    root.start_transaction()
+    root.get_instance(record).set_property("value", three)
+    root.commit()
+    assert entry.state.get_instance(record).get_property("value") == one
+    history = entry.state.property_history(PropertyKey(record, "value", None))
+    assert history.current().source == entry.source
 
 
 def test_secondary_schema_publication_refuses_cross_handle_concept_cycle():
@@ -140,8 +247,10 @@ def test_secondary_schema_publication_refuses_cross_handle_concept_cycle():
     publisher.get_instance(other).set_keyed_property(
         "extends", item, PropertyValue(item, PropertyType.CONCEPT_INSTANCE)
     )
-    with pytest.raises(NotAcceptable, match="concept_cycle"):
+    with pytest.raises(NotAcceptable, match="inheritance cycle") as refused:
         publisher.commit()
+    assert refused.value.reason == "migration_conflict"
+    assert receiver.get_id() in str(refused.value)
     assert (publisher.get_version(), receiver.get_version()) == before
 
 

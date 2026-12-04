@@ -775,6 +775,7 @@ class _Handle(Handle):
 
     def at(self, version):
         self._storage._check(opening=True)
+        captured = self._fixed if self._fixed is not None else self._tx.base if self._tx is not None else None
         if self._fixed is not None:
             limit = self._fixed[0][1].number
         elif self._tx is not None:
@@ -786,15 +787,10 @@ class _Handle(Handle):
                 raise NotThere("change")
             pub = self._unit.envelope.history[version]
             fixed = _historical(self._unit, pub)
+            if captured is not None and not _within(fixed, captured):
+                raise NotThere("change")
         elif isinstance(version, Version):
             owner = self._storage._session.owner
-            captured = (
-                self._fixed
-                if self._fixed is not None
-                else self._tx.base
-                if self._tx is not None
-                else None
-            )
             with owner.lock:
                 fixed = _open_version(owner, version)
                 if (fixed.unit is not self._unit or fixed.publication.number > limit
@@ -1060,8 +1056,12 @@ class _Handle(Handle):
                     _Envelope(pub, _frozen({0: pub})),
                 )
                 from ._migration_schema import _check_birth_bindings
+                from .schema import _check_birth_acyclic
 
-                _check_birth_bindings(_View(unit, pub, base))
+                candidate = _View(unit, pub, base)
+                if len(base) > 1:
+                    _check_birth_acyclic(candidate)
+                _check_birth_bindings(candidate)
                 registry = dict(owner.units)
                 registry[identity] = unit
                 children = self._unit.children + (unit,)
