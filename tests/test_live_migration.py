@@ -129,13 +129,14 @@ def _proposal(handle, subject, name, *, add, drop=(), depends_on=()):
 
 
 def _advance(version, owner):
-    return Version(
-        tuple(
-            LayerChange(
-                layer.handle_uuid, layer.change_number + (layer.handle_uuid == owner)
-            )
-            for layer in version.layers
-        )
+    root = version.layers[0]
+    parents = []
+    for edge in version.graph.nodes[-1].links:
+        parent = version.subview(edge.target)
+        mode = HandleEnum.COW if edge.mode else HandleEnum.OVERLAY
+        parents.append((mode, parent if edge.mode else _advance(parent, owner)))
+    return Version.compose(
+        LayerChange(root.handle_uuid, root.change_number + (root.handle_uuid == owner)), parents
     )
 
 
@@ -168,9 +169,9 @@ def _publish_fixture(handle, proposal):
             snapshot.id,
             metadata.SCHEMA,
             {
-                "format": metadata.text("gyldan.migration_schema.v1"),
+                "format": metadata.text("gyldan.migration_schema.v2"),
                 "concept": metadata.reference(proposal.subject_concept),
-                "view": metadata.json_text(encode_version(version)),
+                "view": metadata.text(encode_version(version)),
                 "graph": metadata.json_text(encode_graph(snapshot.graph)),
                 "digest": metadata.text(snapshot.digest.hex()),
             },
@@ -188,12 +189,12 @@ def _publish_fixture(handle, proposal):
             bind_id,
             metadata.BINDING,
             {
-                "format": metadata.text("gyldan.migration_binding.v1"),
+                "format": metadata.text("gyldan.migration_binding.v2"),
                 "migration": metadata.reference(migration),
                 "handle_uuid": metadata.text(owner_id),
                 "source_schema": metadata.reference(old_snapshot.id),
                 "target_schema": metadata.reference(new_snapshot.id),
-                "source_version": metadata.json_text(
+                "source_version": metadata.text(
                     encode_version(old_snapshot.anchor)
                 ),
                 "role": metadata.text(

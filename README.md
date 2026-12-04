@@ -23,10 +23,13 @@ root.commit()
 ```
 
 The first root request chooses its name. Writes require an explicit transaction.
-Each handle numbers its own changes. COW children retain their creation-time
-parent view; overlay children follow the parent between operations and pin it
-for a transaction. History and query metadata retain immutable views. Query
-results remain bound to the original handle for subsequent property reads.
+Each handle numbers its own changes. A child can have ordered overlay and COW
+links. An overlay follows its parent between operations and pins it for a
+transaction. A COW link keeps its complete creation-time view. The first
+parent owns creation and lists the child. `Version` captures the full graph,
+and `ancestor(path=...)` selects an exact occurrence when a handle appears
+through several branches. History and query metadata retain immutable views.
+Query results remain bound to the original handle for subsequent property reads.
 
 For a sibling workspace checkout, `uv sync --extra test` installs the local
 Core Py and Validator dependencies, and `uv run pytest` runs the tests. See

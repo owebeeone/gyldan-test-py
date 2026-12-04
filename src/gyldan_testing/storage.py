@@ -35,7 +35,7 @@ from gyldan_core.values import _key, _text, _uuid, _validate_tree_layout
 
 from . import _migration_metadata as migration_metadata
 from . import map_order
-from .history import _append
+from .history import _append, _HistoryCursor, _HistoryEntry, _history_steps
 from .schema import (
     _bootstrap,
     _changes_write_validation,
@@ -47,22 +47,70 @@ from .schema import (
 from .state import (
     _ABSENT,
     _DELETED,
+    _branch,
     _capture,
     _captured_closed,
     _Envelope,
     _frozen,
+    _historical,
     _identity,
     _instances,
-    _merge_views,
+    _open_version,
     _Owner,
-    _project,
+    _Parent,
     _Publication,
     _raw,
     _Session,
+    _slots,
     _Transaction,
     _Unit,
+    _View,
     _version,
+    _within,
 )
+
+
+def _publication_effects(tx):
+    """Resolve the exact pending edits and store effects a commit would publish."""
+    pub = tx.base.publication
+
+    def changes_value(slot, value):
+        if slot in tx.owned_writes:
+            return True
+        before = _raw(tx.base, slot)
+        if value is _DELETED:
+            return before is not _ABSENT
+        if before != value:
+            return True
+        address = map_order.collection(slot)
+        if slot.property_instance_id is None or map_order.shape(
+            map_order.definition(tx.base, address, tx)
+        ) != "map":
+            return False
+        old = map_order.raw_position(tx.base, slot)
+        new = tx.positions.get(slot)
+        if (old is not None and new is not None and old.authored is None
+            and new.incarnation == old.incarnation
+            and new.authored == map_order.Placement(old.incarnation)
+            and old.incarnation.origin != tx.base.unit.identity
+            and map_order.shape(map_order.definition(tx.base, address)) == "map"
+        ):
+            return map_order.effective_position(tx.base, slot) != new.authored
+        return old != new
+
+    edits = {slot: value for slot, value in tx.edits.items() if changes_value(slot, value)}
+    stores = {
+        key: value for key, value in tx.stores.items()
+        if key not in pub.stores or pub.stores[key][-1][1] != value
+    }
+    if edits or stores or tx.created:
+        # Equal local writes still establish causal evidence when another effect
+        # commits. An attempt with no effects remains unnumbered.
+        for slot, value in tx.edits.items():
+            previous = pub.slots.get(slot)
+            if value is not _DELETED and previous and previous[-1][1] == value:
+                edits[slot] = value
+    return edits, stores
 
 
 class MemoryStorage(StorageIf):
@@ -161,7 +209,7 @@ class MemoryStorage(StorageIf):
                     high_water,
                 )
                 unit = _Unit(
-                    identity, key, (), None, (), _Envelope(pub, _frozen({0: unnumbered, 1: pub}))
+                    identity, key, (), _Envelope(pub, _frozen({0: unnumbered, 1: pub}))
                 )
                 handle = _Handle(self, unit)
                 units = dict(owner.units)
@@ -539,7 +587,7 @@ class _Handle(Handle):
             raise NotAllowed("transaction_open")
         unit = self._unit
         if not unit.writer.acquire(blocking=False):
-            raise WriterBusy("writer_busy")
+            raise WriterBusy("writer_busy", unit.identity)
         try:
             self._begin_locked()
         except BaseException:
@@ -553,7 +601,7 @@ class _Handle(Handle):
             raise NotAllowed("migration_capture_changed")
         unit = self._unit
         if not unit.writer.acquire(blocking=False):
-            raise WriterBusy("writer_busy")
+            raise WriterBusy("writer_busy", unit.identity)
         try:
             self._begin_locked(origin=TransactionOrigin.MIGRATION_READ, expected=view)
         except BaseException:
@@ -633,7 +681,7 @@ class _Handle(Handle):
 
     def _commit(self, activation_scopes=()):
         from ._migration_live import final_receipt_edits, refresh_receipts
-        from ._migration_publication import verify
+        from ._migration_publication import recheck_publication, verify
 
         active = self._writing()
         tx = refresh_receipts(map_order.track_unplaced(active))
@@ -642,36 +690,7 @@ class _Handle(Handle):
             if self._tx is not active:
                 raise NotAllowed("migration_token_stale")
         pub = tx.base[0][1]
-
-        def changes_value(slot, value):
-            if slot in tx.owned_writes:
-                return True
-            before = _raw(tx.base, slot)
-            if value is _DELETED:
-                return before is not _ABSENT
-            if before != value:
-                return True
-            if slot.property_instance_id is not None and map_order.shape(
-                map_order.definition(tx.base, map_order.collection(slot), tx)
-            ) == "map":
-                old = map_order.raw_position(tx.base, slot)
-                new = tx.positions.get(slot)
-                if (old is not None and new is not None and old.authored is None
-                    and new.incarnation == old.incarnation
-                    and new.authored == map_order.Placement(old.incarnation)
-                    and old.incarnation.origin != tx.base[0][0].identity
-                    and map_order.shape(map_order.definition(tx.base, map_order.collection(slot))) == "map"
-                ):
-                    return map_order.effective_position(tx.base, slot) != new.authored
-                return old != new
-            return False
-
-        edits = {k: v for k, v in tx.edits.items() if changes_value(k, v)}
-        stores = {
-            k: v
-            for k, v in tx.stores.items()
-            if k not in pub.stores or pub.stores[k][-1][1] != v
-        }
+        edits, stores = _publication_effects(tx)
         if not edits and not stores and not tx.created:
             self._finish(tx, TransactionOutcome(Status.NOT_COMMITTED))
             return pub.number
@@ -702,7 +721,7 @@ class _Handle(Handle):
         positions, high_water = map_order.publish(tx, edits)
         candidate = _Publication(
             number,
-            tx.base[1:],
+            tx.base.links,
             _frozen(created),
             _frozen(slots),
             _frozen(store_history),
@@ -711,11 +730,12 @@ class _Handle(Handle):
             high_water,
             pub.activations,
             map_order.binding_links(tx.base, edits),
+            tx.merge_source,
         )
         if activation_scopes:
             candidate = map_order.activate_publication(tx, candidate, activation_scopes)
         if tx.materialized:
-            finalized = final_receipt_edits(tx, ((self._unit, candidate), *tx.base[1:]))
+            finalized = final_receipt_edits(tx, _historical(self._unit, candidate))
             for slot, value in finalized.items():
                 if slot in edits:
                     slots[slot] = _append(pub.slots.get(slot, ()), number, value)
@@ -724,7 +744,9 @@ class _Handle(Handle):
         history[number] = candidate
         envelope = _Envelope(candidate, _frozen(history))
         self._prepare_publication(envelope)
-        self._finish(tx, TransactionOutcome(Status.COMMITTED, number), envelope)
+        with self._storage._session.owner.lock:
+            recheck_publication(self, replace(tx, edits=edits))
+            self._finish(tx, TransactionOutcome(Status.COMMITTED, number), envelope)
         return number
 
     def _prepare_publication(self, envelope):
@@ -744,7 +766,7 @@ class _Handle(Handle):
             raise NotAllowed("fixed")
         self._storage._check(mutable=True)
         if not self._unit.writer.acquire(blocking=False):
-            raise WriterBusy("writer_busy")
+            raise WriterBusy("writer_busy", self._unit.identity)
         try:
             with self._storage._session.owner.lock:
                 self._unit.closed = True
@@ -763,7 +785,7 @@ class _Handle(Handle):
             if not 0 <= version <= limit:
                 raise NotThere("change")
             pub = self._unit.envelope.history[version]
-            fixed = ((self._unit, pub),) + pub.base
+            fixed = _historical(self._unit, pub)
         elif isinstance(version, Version):
             owner = self._storage._session.owner
             captured = (
@@ -773,33 +795,10 @@ class _Handle(Handle):
                 if self._tx is not None
                 else None
             )
-            bounded = (
-                None
-                if captured is None
-                else {u.identity: p.number for u, p in captured}
-            )
-            publications = {}
-            for coordinate in version.layers:
-                unit = owner.units.get(coordinate.handle_uuid)
-                if (
-                    unit is None
-                    or coordinate.change_number not in unit.envelope.history
-                ):
-                    raise NotThere("version")
-                if bounded is not None and coordinate.change_number > bounded.get(
-                    unit.identity, -1
-                ):
-                    raise NotThere("version")
-                publications[unit.identity] = unit.envelope.history[
-                    coordinate.change_number
-                ]
-            fixed = _project(self._unit, publications)
-            if _version(fixed) != version or fixed[0][1].number > limit:
-                raise NotThere("version")
-            for unit, _ in fixed:
-                if unit.mode is HandleEnum.COW and _version(
-                    _project(unit, publications)[1:]
-                ) != _version(unit.initial_parent):
+            with owner.lock:
+                fixed = _open_version(owner, version)
+                if (fixed.unit is not self._unit or fixed.publication.number > limit
+                    or (captured is not None and not _within(fixed, captured))):
                     raise NotThere("version")
         else:
             raise NotAcceptable("invalid_version")
@@ -814,49 +813,119 @@ class _Handle(Handle):
         self._check()
         return tuple(parent.identity for parent in self._unit.parents)
 
-    def _layer(self, layer_uuid):
+    def ancestor(self, id=None, *, path=None):
         view, _ = self._read()
-        identity = self._unit.identity if layer_uuid is None else _uuid(layer_uuid)
-        for unit, pub in view:
-            if unit.identity == identity:
-                selected = _project(unit, {u.identity: p for u, p in view})
-                return unit, pub, selected
-        raise NotThere("layer")
+        branch = _branch(view, id, path=path)
+        return _Handle(
+            self._storage, branch.unit, branch, migration_runner=self._migration_runner
+        )
 
-    def history(self, instance_id, *, layer_uuid=None):
+    def branches(self):
+        view, _ = self._read()
+        return _version(view).branches()
+
+    def _layer(self, layer_uuid, *, path=None):
+        view, _ = self._read()
+        if layer_uuid is None and path is None:
+            return view.unit, view.publication, view
+        selected = _branch(view, layer_uuid, path=path)
+        return selected.unit, selected.publication, selected
+
+    def _history_cursor(self, identity, slot, *, layer_uuid, path):
+        unit, publication, view = self._layer(layer_uuid, path=path)
+        if _identity(view, identity) is _ABSENT:
+            raise NotThere("instance")
+
+        def entry(source, capture):
+            state = _Handle(
+                self._storage, capture.unit, capture, migration_runner=self._migration_runner
+            )
+            return _HistoryEntry(source, state)
+
+        if layer_uuid is not None or path is not None:
+            changes = (publication.touches.get(identity, ()) if slot is None else
+                       (number for number, _ in publication.slots.get(slot, ())))
+            return _HistoryCursor(
+                entry(LayerChange(unit.identity, number), _historical(unit, unit.envelope.history[number]))
+                for number in changes
+            )
+
+        def state(capture):
+            if slot is not None:
+                return _raw(capture, slot)
+            if _identity(capture, identity) is _ABSENT:
+                return _ABSENT
+            values = {}
+            for property_key in _slots(capture):
+                if property_key.record_id == identity:
+                    value = _raw(capture, property_key)
+                    if value is not _ABSENT:
+                        values[property_key] = value
+            return values
+
+        entries = []
+        emitted = set()
+        previous = _ABSENT
+        for source, capture in _history_steps(view):
+            current = state(capture)
+            if current != previous and source not in emitted:
+                entries.append(entry(source, capture))
+                emitted.add(source)
+            previous = current
+        return _HistoryCursor(entries)
+
+    def instance_history(self, instance_id, *, layer_uuid=None, path=None):
+        return self._history_cursor(_uuid(instance_id), None, layer_uuid=layer_uuid, path=path)
+
+    def property_history(self, property, *, layer_uuid=None, path=None):
+        if not isinstance(property, PropertyKey):
+            raise NotAcceptable("invalid_selection")
+        return self._history_cursor(property.record_id, property, layer_uuid=layer_uuid, path=path)
+
+    def history(self, instance_id, *, layer_uuid=None, path=None):
         _uuid(instance_id)
-        unit, pub, view = self._layer(layer_uuid)
+        unit, pub, view = self._layer(layer_uuid, path=path)
         if _identity(view, instance_id) is _ABSENT:
             raise NotThere("instance")
         return tuple(
             LayerChange(unit.identity, n) for n in pub.touches.get(instance_id, ())
         )
 
-    def last_change_number(self, instance_id, *, layer_uuid=None):
-        changes = self.history(instance_id, layer_uuid=layer_uuid)
+    def last_change_number(self, instance_id, *, layer_uuid=None, path=None):
+        changes = self.history(instance_id, layer_uuid=layer_uuid, path=path)
         if not changes:
             raise NotThere("change")
         return changes[-1]
 
-    def previous(self, instance_id, *, layer_uuid=None):
-        changes = self.history(instance_id, layer_uuid=layer_uuid)
+    def previous(self, instance_id, *, layer_uuid=None, path=None):
+        _uuid(instance_id)
+        unit, captured, view = self._layer(layer_uuid, path=path)
+        if _identity(view, instance_id) is _ABSENT:
+            raise NotThere("instance")
+        changes = captured.touches.get(instance_id, ())
         if len(changes) < 2:
             return None
-        unit, _, _ = self._layer(layer_uuid)
-        pub = unit.envelope.history[changes[-2].change_number]
+        pub = unit.envelope.history[changes[-2]]
         return _Handle(
             self._storage,
             unit,
-            ((unit, pub),) + pub.base,
+            _historical(unit, pub),
             migration_runner=self._migration_runner,
         ).get_instance(instance_id)
 
-    def created_instances(self, change):
+    def _observed_publication(self, change):
         if not isinstance(change, LayerChange):
             raise NotAcceptable("invalid_change")
-        _, pub, _ = self._layer(change.handle_uuid)
-        if change.change_number > pub.number:
+        view, _ = self._read()
+        matches = [node for node in view.subviews if node.unit.identity == change.handle_uuid]
+        if not matches:
+            raise NotThere("unknown_branch")
+        if not any(node.publication.number >= change.change_number for node in matches):
             raise NotThere("change")
+        return matches[0].unit.envelope.history[change.change_number]
+
+    def created_instances(self, change):
+        pub = self._observed_publication(change)
         # `created` is cumulative for the layer; an instance's first touch is
         # the change that created it.
         return tuple(
@@ -868,11 +937,7 @@ class _Handle(Handle):
         )
 
     def changed_properties(self, change):
-        if not isinstance(change, LayerChange):
-            raise NotAcceptable("invalid_change")
-        _, pub, _ = self._layer(change.handle_uuid)
-        if change.change_number > pub.number:
-            raise NotThere("change")
+        pub = self._observed_publication(change)
         from gyldan_core import QueryKey
 
         return tuple(
@@ -890,10 +955,10 @@ class _Handle(Handle):
             )
         )
 
-    def last_property_change(self, property, *, layer_uuid=None):
+    def last_property_change(self, property, *, layer_uuid=None, path=None):
         if not isinstance(property, PropertyKey):
             raise NotAcceptable("invalid_selection")
-        unit, pub, view = self._layer(layer_uuid)
+        unit, pub, view = self._layer(layer_uuid, path=path)
         if _identity(view, property.record_id) is _ABSENT:
             raise NotThere("instance")
         events = pub.slots.get(property, ())
@@ -916,19 +981,19 @@ class _Handle(Handle):
             visit(self._unit)
         return iter(result)
 
-    def iterator_for(self, properties, *, layer_uuid=None):
+    def iterator_for(self, properties, *, layer_uuid=None, path=None):
         if not isinstance(properties, (set, frozenset)) or any(
             not isinstance(x, PropertyKey) for x in properties
         ):
             raise NotAcceptable("invalid_selection")
-        unit, pub, _ = self._layer(layer_uuid)
+        unit, pub, _ = self._layer(layer_uuid, path=path)
         numbers = sorted({n for slot in properties for n, _ in pub.slots.get(slot, ())})
         return iter(
             tuple(
                 _Handle(
                     self._storage,
                     unit,
-                    ((unit, event),) + event.base,
+                    _historical(unit, event),
                     migration_runner=self._migration_runner,
                 )
                 for n in numbers
@@ -936,20 +1001,31 @@ class _Handle(Handle):
             )
         )
 
-    def create_handle(self, mode, *, parents=(), bplus_node_size=14, radix_node_size=32):
+    def create_handle(
+        self, mode=None, *, links=None, parents=(), bplus_node_size=14, radix_node_size=32
+    ):
         self._check(mutable=True)
         _validate_tree_layout(bplus_node_size, radix_node_size)
         if (bplus_node_size, radix_node_size) != (14, 32):
             raise NotAllowed("storage_layout_unsupported")
         if self._tx is not None:
             raise NotAllowed("transaction_open")
-        if not isinstance(mode, HandleEnum):
-            raise NotAcceptable("invalid_mode")
-        if not isinstance(parents, (tuple, list)) or any(
-            not isinstance(p, _Handle) for p in parents
-        ):
+        if not isinstance(parents, (tuple, list)):
             raise NotAcceptable("invalid_parents")
-        handles = (self, *parents)
+        if links is None:
+            if not isinstance(mode, HandleEnum):
+                raise NotAcceptable("invalid_mode")
+            links = tuple((parent, mode) for parent in (self, *parents))
+        elif mode is not None or parents or not isinstance(links, (tuple, list)) or not links:
+            raise NotAcceptable("invalid_parents")
+        if any(not isinstance(link, (tuple, list)) or len(link) != 2
+               or not isinstance(link[0], _Handle) for link in links):
+            raise NotAcceptable("invalid_parents")
+        handles = tuple(parent for parent, _ in links)
+        if handles[0]._unit is not self._unit:
+            raise NotAcceptable("invalid_parent_owner")
+        if any(not isinstance(link_mode, HandleEnum) for _, link_mode in links):
+            raise NotAcceptable("invalid_mode")
         owner = self._storage._session.owner
         if any(p._storage._session.owner is not owner for p in handles):
             raise NotAcceptable("foreign_parent")
@@ -964,35 +1040,31 @@ class _Handle(Handle):
         try:
             for unit in sorted(units, key=lambda u: u.identity):
                 if not unit.writer.acquire(blocking=False):
-                    raise WriterBusy("writer_busy")
+                    raise WriterBusy("writer_busy", unit.identity)
                 acquired.append(unit)
             with owner.lock:
                 for handle in handles:
                     handle._check(mutable=True)
-                parent_views = tuple(_capture(unit) for unit in units)
-                base = _merge_views(parent_views)
-                captured_closed = frozenset()
-                if mode is HandleEnum.COW:
-                    captured_closed = frozenset().union(
-                        *(_captured_closed(view) for view in parent_views)
-                    )
+                captured = {}
+                base = tuple((link_mode, _capture(parent._unit, captured))
+                             for parent, link_mode in links)
                 identity = owner.allocate()
                 empty = _frozen({})
                 pub = _Publication(0, base, empty, empty, empty, empty)
                 unit = _Unit(
                     identity,
                     identity,
-                    units,
-                    mode,
-                    base,
+                    tuple(_Parent(link_mode, view, _captured_closed(view) if link_mode is HandleEnum.COW
+                                  else frozenset())
+                          for link_mode, view in base),
                     _Envelope(pub, _frozen({0: pub})),
-                    initial_parent_closed=captured_closed,
                 )
+                from ._migration_schema import _check_birth_bindings
+
+                _check_birth_bindings(_View(unit, pub, base))
                 registry = dict(owner.units)
                 registry[identity] = unit
-                child_lists = tuple(
-                    (parent, parent.children + (unit,)) for parent in units
-                )
+                children = self._unit.children + (unit,)
                 handle = _Handle(
                     self._storage, unit, migration_runner=self._migration_runner
                 )
@@ -1000,8 +1072,7 @@ class _Handle(Handle):
                 local[identity] = handle
                 owner.units = registry
                 self._storage._session.handles = local
-                for parent, children in child_lists:
-                    parent.children = children
+                self._unit.children = children
                 return handle
         finally:
             for unit in reversed(acquired):

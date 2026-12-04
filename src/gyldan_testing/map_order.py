@@ -20,13 +20,16 @@ from .schema import _definitions, _entries, _parents, _slot
 from .state import (
     _ABSENT,
     _DELETED,
-    _capture,
     _frozen,
+    _historical,
     _identity,
     _instances,
-    _project,
     _raw,
+    _replace_live,
+    _slot_winner,
     _slots,
+    _subviews,
+    _within,
 )
 
 
@@ -52,7 +55,7 @@ class KeyedPlacement:
 class Activation:
     owner: str
     change: int
-    before: tuple
+    before: object
     binding: tuple
     positions: object
 
@@ -81,10 +84,8 @@ def shape(binding):
 def raw_position(view, slot, tx=None):
     if tx is not None and slot in tx.edits:
         return tx.positions.get(slot)
-    for _, pub in view:
-        if slot in pub.slots:
-            return pub.positions.get(slot)
-    return None
+    winner = _slot_winner(view, slot)
+    return None if winner is None else winner[0].publication.positions.get(slot)
 
 
 def high_water(view, address, staged):
@@ -244,21 +245,21 @@ def binding_links(view, edits):
 
 
 def _slot_run(view, slot, tx=None):
-    for index, (unit, pub) in enumerate(view):
-        history = pub.slots.get(slot, ())
-        if index == 0 and tx is not None and slot in tx.edits:
-            value = tx.edits[slot]
-            if not history or history[-1][1] != value:
-                return unit.identity, pub.number + 1, _link_continuation(tx.base, slot, value)
-        if history:
-            value = history[-1][1]
-            start = history[-1][0]
-            for change, prior in reversed(history[:-1]):
-                if prior != value:
-                    break
-                start = change
-            return unit.identity, start, pub.binding_links.get(slot)
-    raise NotAllowed("inconsistent_state")
+    if tx is not None and slot in tx.edits:
+        value = tx.edits[slot]
+        history = view.publication.slots.get(slot)
+        if not history or history[-1][1] != value:
+            return (view.unit.identity, view.publication.number + 1,
+                    _link_continuation(tx.base, slot, value))
+    winner = _slot_winner(view, slot)
+    if winner is None:
+        raise NotAllowed("inconsistent_state")
+    node, (start, value) = winner
+    for change, prior in reversed(node.publication.slots[slot][:-1]):
+        if prior != value:
+            break
+        start = change
+    return node.unit.identity, start, node.publication.binding_links.get(slot)
 
 
 def _source(view, slot, tx=None):
@@ -306,33 +307,23 @@ def _concept_binding(view, actual, name, bound, tx=None):
 
 
 def _scopes(view):
-    publications = {unit.identity: pub for unit, pub in view}
-    seen = set()
-
-    def visit(unit):
-        if unit.identity not in seen:
-            seen.add(unit.identity)
-            yield _project(unit, publications)
-            for parent in unit.parents:
-                yield from visit(parent)
-
-    yield from visit(view[0][0])
+    return _subviews((view,))
 
 
 def _covers(new, old):
-    before = dict(new.before)
-    return before.get(old.owner, -1) >= old.change and all(
-        before.get(owner, -1) >= number for owner, number in old.before
-    )
+    before = _highest_changes(new.before)
+    return before.get(old.owner, -1) >= old.change and _within(old.before, new.before)
+
+
+def _highest_changes(view):
+    changes = {}
+    for unit, publication in view:
+        changes[unit.identity] = max(changes.get(unit.identity, 0), publication.number)
+    return changes
 
 
 def _contains_capture(selected, required):
-    if len(selected) != len(required) or any(
-        actual is not recorded for (actual, _), (recorded, _) in zip(selected, required, strict=True)
-    ):
-        raise NotAllowed("inconsistent_state")
-    return all(actual.number >= recorded.number
-               for (_, actual), (_, recorded) in zip(selected, required, strict=True))
+    return _within(required, selected)
 
 
 def _retained_raw_before_activation(view, lower, slot, raw, binding, activation):
@@ -341,19 +332,17 @@ def _retained_raw_before_activation(view, lower, slot, raw, binding, activation)
     fallback = Placement(raw.incarnation)
     if raw.authored is not None and raw.authored != fallback:
         return None
-    boundary = next(index for index, (unit, _) in enumerate(view) if unit is lower[0][0])
-    prefix = view[:boundary]
-    if not prefix or any(unit.parents != (view[index + 1][0],)
-                         for index, (unit, _) in enumerate(prefix)):
+    prefix = []
+    current = view
+    while current is not lower and len(current.links) == 1:
+        prefix.append(current)
+        current = current.links[0][1]
+    if current is not lower or not prefix:
         return None
-    if tuple(unit.identity for unit, _ in lower) != tuple(owner for owner, _ in activation.before):
-        raise NotAllowed("inconsistent_state")
-    cut = dict(activation.before)
-    if any(cut[unit.identity] > pub.number for unit, pub in lower):
+    earlier = activation.before
+    if not _within(earlier, lower):
         return None
-    earlier = tuple((unit, unit.envelope.history.get(cut[unit.identity])) for unit, _ in lower)
-    if any(pub is None for _, pub in earlier):
-        raise NotAllowed("inconsistent_state")
+    cut = _highest_changes(earlier)
     address = collection(slot)
     old_raw = raw_position(earlier, slot)
     if (shape(definition(earlier, address)) != "list" or old_raw is None
@@ -365,9 +354,9 @@ def _retained_raw_before_activation(view, lower, slot, raw, binding, activation)
         return all(unit.identity not in cut or pub.number <= cut[unit.identity]
                    for unit, pub in capture)
 
-    if any(not within_cut(unit.initial_parent) for unit, _ in prefix):
+    if any(not within_cut(node.unit.initial_parent) for node in prefix):
         return None
-    higher = {unit.identity: (unit, pub) for unit, pub in prefix}
+    higher = {node.unit.identity: (node.unit, node.publication) for node in prefix}
     upper_source = False
     for _, owner, number in binding[3]:
         if owner in higher:
@@ -384,7 +373,9 @@ def _retained_raw_before_activation(view, lower, slot, raw, binding, activation)
             return None
     if not upper_source:
         return None
-    before = (*prefix, *earlier)
+    before = earlier
+    for node in reversed(prefix):
+        before = replace(node, links=((node.links[0][0], before),))
     prior = raw_position(before, slot)
     if (_binding(before, address) == binding and prior is not None
         and prior.incarnation == raw.incarnation and effective_position(before, slot) == fallback
@@ -395,7 +386,6 @@ def _retained_raw_before_activation(view, lower, slot, raw, binding, activation)
 
 def _activation_for_capture(unit, publication, scope, address, binding, predecessors):
     identity = scope[0][0].identity
-    coordinates = tuple(layer.identity for layer, _ in scope)
     through = publication.number
     while publication is not None:
         candidate = publication.activations.get((identity, address))
@@ -403,10 +393,7 @@ def _activation_for_capture(unit, publication, scope, address, binding, predeces
             return None
         if candidate.owner != unit.identity or not 0 < candidate.change <= through:
             raise NotAllowed("inconsistent_state")
-        if tuple(owner for owner, _ in candidate.before) != coordinates:
-            raise NotAllowed("inconsistent_state")
-        if all(number <= root.number
-               for (_, number), (_, root) in zip(candidate.before, scope, strict=True)):
+        if _within(candidate.before, scope):
             return candidate
         if candidate.binding == binding and unit is not scope[0][0]:
             predecessors.append((unit, candidate.before))
@@ -418,29 +405,22 @@ def _activation_for_capture(unit, publication, scope, address, binding, predeces
 
 
 def _activation_predecessor(view, publisher, before):
-    publications = {unit.identity: root for unit, root in view}
-    captured = dict(before)
-    lower = _project(publisher, publications)
-    cut = {unit.identity: captured[unit.identity] for unit, _ in lower}
-    if any(cut[unit.identity] > root.number for unit, root in lower):
+    selected = next((node for node in _subviews((view,), live_only=True)
+                     if node.unit is publisher), None)
+    earlier = next((node for node in _subviews((before,), live_only=True)
+                    if node.unit is publisher), None)
+    if selected is None or earlier is None or earlier == selected or not _within(earlier, selected):
         return None
-    if all(cut[unit.identity] == root.number for unit, root in lower):
-        return None
+    cut = _highest_changes(earlier)
 
     def fits_cut(coordinates):
         return all(unit.identity not in cut or root.number <= cut[unit.identity]
                    for unit, root in coordinates)
 
-    earlier = []
     for unit, root in view:
-        if unit.identity in cut:
-            root = unit.envelope.history.get(cut[unit.identity])
-            if root is None:
-                raise NotAllowed("inconsistent_state")
-        elif not fits_cut(root.base) or not fits_cut(unit.initial_parent):
+        if unit.identity not in cut and (not fits_cut(root.base) or not fits_cut(unit.initial_parent)):
             return None
-        earlier.append((unit, root))
-    return tuple(earlier)
+    return _replace_live(view, publisher, lambda _: earlier)
 
 
 def _recorded_position(view, slot, raw, tx, planned=None):
@@ -525,14 +505,13 @@ def _retained_lower_activation(view, slot, raw):
             root = head.envelope.history.get(number)
             if root is None:
                 raise NotAllowed("inconsistent_state")
-            coordinates = ((head.identity, number), *((unit.identity, base.number) for unit, base in root.base))
-            earlier = _activation_predecessor(view, head, coordinates)
+            earlier = _activation_predecessor(view, head, _historical(head, root))
             if earlier is None or _binding(earlier, address) != active:
                 continue
             old_position = raw_position(earlier, slot)
             if old_position is None or old_position.incarnation != raw.incarnation:
                 continue
-            old_lower = _project(head, {unit.identity: root for unit, root in earlier})
+            old_lower = next(node for node in _scopes(earlier) if node.unit is head)
             old_binding = _binding(old_lower, address)
             if old_binding is not None and old_binding[1:3] == active[1:3]:
                 retained = _recorded_position(earlier, slot, old_position, None)
@@ -558,7 +537,7 @@ def _authored_as_non_map(owner_view, slot, raw):
             raise NotAllowed("inconsistent_state")
     if birth is None:
         return False
-    capture = ((owner, birth), *birth.base)
+    capture = _historical(owner, birth)
     if not _contains_capture(owner_view, capture) or shape(definition(capture, collection(slot))) == "map":
         return False
     if raw.incarnation.origin == owner.identity:
@@ -568,14 +547,12 @@ def _authored_as_non_map(owner_view, slot, raw):
     previous = owner.envelope.history.get(birth.number - 1)
     if previous is None:
         raise NotAllowed("inconsistent_state")
-    predecessor = ((owner, previous), *birth.base)
+    predecessor = replace(capture, publication=previous)
     if raw_position(predecessor, slot) != raw:
         return False
-    for layer, publication in predecessor[1:]:
-        if slot in publication.slots:
-            return _authored_as_non_map(
-                _project(layer, {unit.identity: pub for unit, pub in predecessor}), slot, raw
-            )
+    winner = _slot_winner(predecessor, slot)
+    if winner is not None and winner[0].unit is not owner:
+        return _authored_as_non_map(winner[0], slot, raw)
     return False
 
 
@@ -597,20 +574,16 @@ def _resolved_position(view, slot, tx=None, *, pending_activation=None, planned=
     # A later raw entry can arrive from a lower non-map binding after activation.
     address = collection(slot)
     active = _binding(view, address, tx)
-    for index, (_, publication) in enumerate(view):
-        if index == 0 and tx is not None and slot in tx.edits:
-            break
-        if slot in publication.slots:
-            owner_view = _project(
-                view[index][0], {unit.identity: pub for unit, pub in view}
-            )
+    if tx is None or slot not in tx.edits:
+        winner = _slot_winner(view, slot)
+        if winner is not None:
+            owner_view = winner[0]
             author = _binding(owner_view, address)
             if author is None or (
-                index and active is not None and author[1:3] != active[1:3]
+                owner_view is not view and active is not None and author[1:3] != active[1:3]
                 and _authored_as_non_map(owner_view, slot, raw)
             ):
                 return Placement(raw.incarnation)
-            break
     return None
 
 
@@ -684,20 +657,11 @@ def needs_activation(tx):
     )
 
 
-def _frontier(unit):
-    views = {}
-    to_visit = [unit]
-    while to_visit:
-        scope = to_visit.pop()
-        if scope in views:
-            continue
-        views[scope] = _capture(scope)
-        to_visit.extend(
-            child
-            for child in reversed(scope.children)
-            if child.mode is HandleEnum.OVERLAY
-        )
-    return views
+def _frontier(handle):
+    from .migrations import _capture_views
+
+    _, scopes = _capture_views(handle, include_retained=False)
+    return {view.unit: view for view, _ in scopes.values()}
 
 
 def _can_change_map_binding(before, after):
@@ -720,7 +684,7 @@ def reserve_frontier(handle, tx, held):
         return
     owner = handle._storage._session.owner
     with owner.lock:
-        initial = _frontier(handle._unit)
+        initial = _frontier(handle)
         pub = tx.base[0][1]
         number = pub.number + 1
         slots = dict(pub.slots)
@@ -748,8 +712,7 @@ def reserve_frontier(handle, tx, held):
             if unit in ancestors:
                 continue
             ancestors.add(unit)
-            if unit.mode is not HandleEnum.COW:
-                to_visit.extend(unit.parents)
+            to_visit.extend(link.birth.unit for link in unit.links if link.mode is HandleEnum.OVERLAY)
     if not changed:
         yield ()
         return
@@ -759,10 +722,10 @@ def reserve_frontier(handle, tx, held):
             ancestors - set(held) - {handle._unit}, key=lambda item: item.identity
         ):
             if not unit.writer.acquire(blocking=False):
-                raise WriterBusy("writer_busy")
+                raise WriterBusy("writer_busy", unit.identity)
             locked.append(unit)
         with owner.lock:
-            observed = _frontier(handle._unit)
+            observed = _frontier(handle)
             if observed != initial or observed[handle._unit] != tx.base:
                 raise SchemaChanged("schema_changed")
         yield tuple(observed.values())
@@ -829,9 +792,7 @@ def _activate(before, after, address, origin, staged, tx=None):
 
 
 def _replace_publisher(view, publisher, publication):
-    return tuple(
-        (unit, publication if unit is publisher else root) for unit, root in view
-    )
+    return _replace_live(view, publisher, lambda node: replace(node, publication=publication))
 
 
 def _candidate_addresses(before, after):
@@ -878,7 +839,7 @@ def _preserved_positions(before, after, address, publisher, number):
         elif prospective is not None:
             position = prospective
         else:
-            supplier = next(unit for unit, root in after if slot in root.slots)
+            supplier = _slot_winner(after, slot)[0].unit
             if supplier is not publisher or raw.incarnation.origin != publisher.identity or raw.authored:
                 raise NotAllowed("inconsistent_state")
             position = Placement(raw.incarnation)
@@ -901,7 +862,7 @@ def activate_publication(tx, publication, scopes):
         activations[scope, address] = Activation(
             publisher.identity,
             publication.number,
-            tuple((unit.identity, root.number) for unit, root in before),
+            before,
             binding,
             positions,
         )

@@ -6,7 +6,6 @@ from dataclasses import dataclass, replace
 from gyldan_core import (
     ROOT_CONCEPT_ID,
     ROOT_PROPERTY_CONCEPT_ID,
-    HandleEnum,
     NotAcceptable,
     NotAllowed,
     NotThere,
@@ -30,10 +29,16 @@ from . import _migration_metadata as metadata
 from . import map_order
 from ._migration_schema import (
     _apply_detached,
+    _binding_candidates,
     _fallback_conflicts,
+    _field,
     _graph,
+    _live_ancestors,
+    _nearest_definitions,
+    _same_binding,
     _target_version,
     _validate_changed_definitions,
+    _visible_ancestors,
 )
 from .migrations import (
     _Assessment,
@@ -47,7 +52,7 @@ from .migrations import (
 )
 from .queries import _descriptors
 from .schema import _is_a, _slot, _validate_assignment, _validate_topology
-from .state import _DELETED, _frozen, _identity, _instances, _slots, _version
+from .state import _DELETED, _frozen, _identity, _instances, _replace_live, _slots, _subviews, _version
 
 
 @dataclass(frozen=True)
@@ -150,15 +155,12 @@ def _capture_publication(handle, *, include_retained=True):
         raise _stale() from error
 
 
-def _reservation_ids(base, topology):
-    # Frozen layers remain in the capture and topology evidence. Only live
-    # ancestors through the first COW unit can change this endpoint's view.
-    frozen = {unit.identity for unit, _ in base}
-    for unit, _ in base:
-        frozen.remove(unit.identity)
-        if unit.mode is HandleEnum.COW:
-            break
-    return tuple(row[0] for row in topology if row[0] not in frozen)
+def _reservation_ids(scans):
+    return tuple(sorted({
+        node.unit.identity
+        for view, retained in scans.values() if not retained
+        for node in _subviews((view,), live_only=True)
+    }))
 
 
 @contextmanager
@@ -166,10 +168,10 @@ def _reserve(handle, *, transfer=True, include_retained=True, held_units=()):
     owner = handle._storage._session.owner
     while True:
         with owner.lock:
-            base, _, topology = _capture_publication(
+            _, scans, topology = _capture_publication(
                 handle, include_retained=include_retained
             )
-            selected = _reservation_ids(base, topology)
+            selected = _reservation_ids(scans)
             units = tuple(owner.units[identity] for identity in selected)
         reserved = []
         try:
@@ -177,13 +179,13 @@ def _reserve(handle, *, transfer=True, include_retained=True, held_units=()):
                 if unit is handle._unit or unit in held_units:
                     continue
                 if not unit.writer.acquire(blocking=False):
-                    raise WriterBusy("writer_busy")
+                    raise WriterBusy("writer_busy", unit.identity)
                 reserved.append(unit)
             with owner.lock:
-                base, _, topology = _capture_publication(
+                _, scans, topology = _capture_publication(
                     handle, include_retained=include_retained
                 )
-                if _reservation_ids(base, topology) != selected:
+                if _reservation_ids(scans) != selected:
                     continue
             yield tuple(reserved), topology
             if transfer:
@@ -267,9 +269,8 @@ def _check_pending(tx, prepared, assessment, publishing):
     try:
         pending = _apply_detached(tx.base, publishing, tx.created, tx.edits)[0][1]
         for binding in affected.values():
-            target = tuple(
-                (unit, pending if unit is publishing else pub)
-                for unit, pub in binding.source
+            target = _replace_live(
+                binding.source, publishing, lambda node: replace(node, publication=pending)
             )
             if encode_graph(_graph(target)) != encode_graph(
                 binding.source_schema.graph
@@ -324,9 +325,9 @@ def _batch(handle, prepared, assessment, binding_ids):
             schema.id,
             metadata.SCHEMA,
             {
-                "format": metadata.text("gyldan.migration_schema.v1"),
+                "format": metadata.text("gyldan.migration_schema.v2"),
                 "concept": metadata.reference(subject),
-                "view": metadata.json_text(encode_version(version)),
+                "view": metadata.text(encode_version(version)),
                 "graph": metadata.json_text(encode_graph(schema.graph)),
                 "digest": metadata.text(schema.digest.hex()),
             },
@@ -344,12 +345,12 @@ def _batch(handle, prepared, assessment, binding_ids):
             identity,
             metadata.BINDING,
             {
-                "format": metadata.text("gyldan.migration_binding.v1"),
+                "format": metadata.text("gyldan.migration_binding.v2"),
                 "migration": metadata.reference(migration),
                 "handle_uuid": metadata.text(receiver),
                 "source_schema": metadata.reference(source.id),
                 "target_schema": metadata.reference(target.id),
-                "source_version": metadata.json_text(encode_version(source.anchor)),
+                "source_version": metadata.text(encode_version(source.anchor)),
                 "role": metadata.text(
                     "publisher"
                     if receiver == publisher
@@ -401,9 +402,8 @@ def _project(tx, prepared):
     for binding in prepared._bindings:
         if binding.retained_cow:
             continue
-        target = tuple(
-            (unit, publication if unit is publishing else state)
-            for unit, state in binding.source
+        target = _replace_live(
+            binding.source, publishing, lambda node: replace(node, publication=publication)
         )
         if tuple(
             _fallback_conflicts(
@@ -415,9 +415,7 @@ def _project(tx, prepared):
             target, prepared.proposal.subject_concept, prepared._migration
         ):
             raise NotAcceptable("migration_conflict")
-    return (
-        (publishing, replace(publication, number=publication.number + 1)),
-    ) + projected[1:]
+    return replace(projected, publication=replace(publication, number=publication.number + 1))
 
 
 def stage(handle, expected_attempt, prepared, assessment):
@@ -465,9 +463,7 @@ def verify(handle, tx):
     _check_runtime(seal.prepared, seal.assessment)
     owner = handle._storage._session.owner
     with owner.lock:
-        _, _, topology = _capture_publication(handle)
-        if topology != seal.prepared._topology:
-            raise _stale()
+        recheck_publication(handle, tx)
     if any(
         tx.created.get(identity) != actual for identity, actual in seal.created.items()
     ) or any(tx.edits.get(slot) != value for slot, value in seal.edits.items()):
@@ -498,15 +494,21 @@ def note_old_epoch(tx, slot):
     return replace(tx, old_epoch_writes=_frozen(edits))
 
 
-def _protected_changes(tx, views):
+def _projected_direct_views(tx, views):
+    from .storage import _publication_effects
+
     publisher = tx.base[0][0]
-    publication = _apply_detached(tx.base, publisher, tx.created, tx.edits)[0][1]
+    edits, _ = _publication_effects(map_order.track_unplaced(tx))
+    publication = _apply_detached(tx.base, publisher, tx.created, edits)[0][1]
     for source, retained in views.values():
-        if retained:
-            continue
-        target = tuple(
-            (unit, publication if unit is publisher else pub) for unit, pub in source
-        )
+        if not retained:
+            yield source, _replace_live(
+                source, publisher, lambda node: replace(node, publication=publication)
+            )
+
+
+def _protected_changes(tx, views):
+    for source, target in _projected_direct_views(tx, views):
         for actual in _instances(target):
             if _identity(target, actual) != ROOT_CONCEPT_ID:
                 continue
@@ -525,6 +527,76 @@ def _protected_changes(tx, views):
             after = _descriptors(target, (actual,)).get(actual)
             if before != after or any(_fallback_conflicts(source, target, actual)):
                 yield source, target, actual, False
+
+
+def _edits_fallback_binding(tx):
+    definition_fields = {
+        "name", "property_type", "shape", "element_type", "value_type", "target_concept"
+    }
+    for slot in tx.edits:
+        kind = tx.created.get(slot.record_id, _identity(tx.base, slot.record_id))
+        name = slot.property_name
+        if (
+            kind == ROOT_CONCEPT_ID and name in ("properties", "extends")
+            or kind == ROOT_PROPERTY_CONCEPT_ID and name in definition_fields
+        ):
+            return True
+    return False
+
+
+def _describe_fallback_binding(definition):
+    details = [
+        f"type={definition.property_type.value}",
+        f"shape={_field(definition, 'shape') or 'unspecified'}",
+    ]
+    for name in ("element_type", "value_type", "target_concept"):
+        if (value := _field(definition, name)) is not None:
+            details.append(f"{name}={value}")
+    return f"{definition.identity} ({', '.join(details)})"
+
+
+def _check_ordinary_fallback(tx, views):
+    needs_authority = False
+    for source, target in _projected_direct_views(tx, views):
+        ancestors = tuple(_live_ancestors(source, target))
+        if not ancestors:
+            continue
+        for concept in sorted(_instances(target)):
+            if _identity(target, concept) != ROOT_CONCEPT_ID:
+                continue
+            after = _binding_candidates(target, concept)
+            before = (
+                _binding_candidates(source, concept)
+                if _identity(source, concept) == ROOT_CONCEPT_ID else {}
+            )
+            for source_parent, target_parent, path in ancestors:
+                for actual in _visible_ancestors(target, target_parent, concept):
+                    new_parent = _nearest_definitions(target_parent, actual)
+                    old_parent = (
+                        _nearest_definitions(source_parent, actual)
+                        if _identity(source_parent, actual) == ROOT_CONCEPT_ID else {}
+                    )
+                    for name, receivers in sorted(after.items()):
+                        ancestor, previous = new_parent.get(name), old_parent.get(name)
+                        ancestor_unchanged = _same_binding(ancestor, previous)
+                        prior_receivers = before.get(name, ())
+                        if previous is not None and not ancestor_unchanged:
+                            needs_authority = True
+                        for receiver in receivers:
+                            receiver_unchanged = any(_same_binding(receiver, old) for old in prior_receivers)
+                            if _same_binding(receiver, ancestor):
+                                continue
+                            if ancestor is not None and (not ancestor_unchanged or not receiver_unchanged):
+                                raise NotAcceptable(
+                                    "migration_conflict",
+                                    f"migration_conflict: live path {' -> '.join(path)} for concept "
+                                    f"{concept} property {name}. Receiver definition "
+                                    f"{_describe_fallback_binding(receiver)} differs from ancestor "
+                                    f"definition {_describe_fallback_binding(ancestor)}",
+                                )
+                            if not receiver_unchanged:
+                                needs_authority = True
+    return needs_authority
 
 
 def _verify_compatible_tails(tx, views):
@@ -577,6 +649,17 @@ def _keeps_created_receipts(tx):
     return True
 
 
+def recheck_publication(handle, tx):
+    """Recheck committed definitions while holding the publication lock."""
+    if tx.migration is not None:
+        _, _, topology = _capture_publication(handle)
+        if topology != tx.migration.prepared._topology:
+            raise _stale()
+    elif _edits_fallback_binding(tx):
+        _, views = _capture_views(handle, include_retained=False)
+        _check_ordinary_fallback(tx, views)
+
+
 @contextmanager
 def guard_direct_schema(handle, tx, *, held_units=()):
     if tx.migration is not None or (
@@ -593,13 +676,19 @@ def guard_direct_schema(handle, tx, *, held_units=()):
     owner = handle._storage._session.owner
     with owner.lock:
         _, views = _capture_views(handle, include_retained=False)
+    check_fallback = _edits_fallback_binding(tx)
     try:
-        guarded = next(
-            _protected_changes(tx, views), None
-        ) is not None or not _keeps_created_receipts(tx)
+        structural_guard = check_fallback and _check_ordinary_fallback(tx, views)
     except (NotAcceptable, NotThere):
-        guarded = True
-    if not guarded:
+        structural_guard = True
+    try:
+        migration_guard = (
+            next(_protected_changes(tx, views), None) is not None
+            or not _keeps_created_receipts(tx)
+        )
+    except (NotAcceptable, NotThere):
+        migration_guard = True
+    if not structural_guard and not migration_guard:
         yield ()
         return
 
@@ -608,14 +697,16 @@ def guard_direct_schema(handle, tx, *, held_units=()):
     ) as (reserved, _):
         with owner.lock:
             base, views = _capture_views(handle, include_retained=False)
-        if _version(base) != _version(tx.base):
-            raise SchemaChanged("schema_changed")
         try:
+            if check_fallback:
+                _check_ordinary_fallback(tx, views)
+            if migration_guard and _version(base) != _version(tx.base):
+                raise SchemaChanged("schema_changed")
             _verify_compatible_tails(tx, views)
             if not _keeps_created_receipts(tx):
                 raise SchemaChanged("schema_changed")
         except (NotAcceptable, NotThere) as error:
-            if error.reason == "migration_conflict":
+            if error.reason in {"migration_conflict", "concept_cycle"}:
                 raise
             raise SchemaChanged("schema_changed") from error
         yield reserved

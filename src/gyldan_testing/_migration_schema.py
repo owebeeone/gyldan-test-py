@@ -6,6 +6,7 @@ from gyldan_core import (
     ROOT_CONCEPT_ID,
     ROOT_PROPERTY_CONCEPT_ID,
     ConceptDescriptor,
+    HandleEnum,
     LayerChange,
     NotAcceptable,
     PropertyDescriptor,
@@ -30,7 +31,7 @@ from .schema import (
     _validate_assignment,
     _validate_topology,
 )
-from .state import _ABSENT, _DELETED, _frozen, _identity, _instances, _project, _version
+from .state import _ABSENT, _DELETED, _frozen, _identity, _instances, _replace_live, _version
 
 _DEFINITION_METADATA = (
     "python_name",
@@ -222,39 +223,35 @@ def _definition_edits(definition):
 
 
 def _apply_detached(view, owner, created, edits):
-    """Replace the one layer publishing these slots without adding a change."""
-    result = []
-    for unit, publication in view:
-        if unit is owner:
-            slots = dict(publication.slots)
-            for slot, value in edits.items():
-                # The prospective slots are ordinary first-visible resolution
-                # events and the detached publication retains the source anchor.
-                slots[slot] = _append(
-                    slots.get(slot, ()), publication.number + 1, value
-                )
-            publication = replace(
-                publication,
-                slots=_frozen(slots),
-                created=_frozen({**publication.created, **created}),
-                binding_links=map_order.binding_links(
-                    _project(owner, {layer.identity: old for layer, old in view}), edits
-                ),
-            )
-        result.append((unit, publication))
-    return tuple(result)
+    """Replace the publishing subview on live paths without adding a change."""
+    def apply(node):
+        publication = node.publication
+        slots = dict(publication.slots)
+        for slot, value in edits.items():
+            slots[slot] = _append(slots.get(slot, ()), publication.number + 1, value)
+        return replace(node, publication=replace(
+            publication,
+            links=node.links,
+            slots=_frozen(slots),
+            created=_frozen({**publication.created, **created}),
+            binding_links=map_order.binding_links(node, edits),
+        ))
+
+    return _replace_live(view, owner, apply)
 
 
 def _target_version(version, publisher):
-    return Version(
-        tuple(
-            LayerChange(
-                layer.handle_uuid,
-                layer.change_number + (layer.handle_uuid == publisher),
-            )
-            for layer in version.layers
-        )
-    )
+    nodes = version.graph.nodes
+    transformed = []
+    for index, node in enumerate(nodes):
+        subview = version.subview(index)
+        root = subview.layers[0]
+        transformed.append(Version.compose(
+            LayerChange(root.handle_uuid, root.change_number + (root.handle_uuid == publisher)),
+            tuple((HandleEnum.COW, version.subview(edge.target)) if edge.mode else
+                  (HandleEnum.OVERLAY, transformed[edge.target]) for edge in node.links),
+        ))
+    return transformed[-1]
 
 
 def _project_publisher(view, proposal):
@@ -353,11 +350,29 @@ def _check_unrelated_users(view, subject, definition):
 
 def _nearest_definitions(view, concept):
     """Nearest definitions for structural comparison, before strict conflict checks."""
-    result = _own_definitions(view, concept)
-    for parent in _parents(view, concept):
-        for name, prop in _nearest_definitions(view, parent).items():
-            result.setdefault(name, prop)
-    return result
+    return {name: options[0] for name, options in _binding_candidates(view, concept).items()}
+
+
+def _binding_candidates(view, concept):
+    """Collect bindings even when a prospective concept graph disagrees."""
+    bindings = {}
+    pending, seen, active = [(concept, False)], set(), set()
+    while pending:
+        current, exiting = pending.pop()
+        if exiting:
+            active.remove(current)
+            seen.add(current)
+            continue
+        if current in active:
+            raise NotAcceptable("concept_cycle")
+        if current in seen:
+            continue
+        active.add(current)
+        for name, definition in _own_definitions(view, current).items():
+            bindings.setdefault(name, {})[definition.identity] = definition
+        pending.append((current, True))
+        pending.extend((parent, False) for parent in reversed(_parents(view, current)))
+    return {name: tuple(values.values()) for name, values in bindings.items()}
 
 
 def _visible_ancestors(view, ancestor_view, concept):
@@ -374,10 +389,7 @@ def _fallback_conflicts(source, target, subject):
         before = _nearest_definitions(source, concept)
         after = _nearest_definitions(target, concept)
         conflicts = {}
-        for depth in range(1, len(target)):
-            if target[depth - 1][0].mode.value != "overlay":
-                break
-            source_parent, target_parent = source[depth:], target[depth:]
+        for source_parent, target_parent, _ in _live_ancestors(source, target):
             for ancestor in _visible_ancestors(source, source_parent, concept):
                 old_fields = _nearest_definitions(source_parent, ancestor)
                 for name, parent_prop in _nearest_definitions(
@@ -394,3 +406,39 @@ def _fallback_conflicts(source, target, subject):
                     ):
                         conflicts[name] = child_prop
         yield from ((concept, conflicts[name]) for name in sorted(conflicts))
+
+
+def _live_ancestors(source, target):
+    pending = [(source, target, (target.unit.identity,))]
+    seen = set()
+    while pending:
+        before, after, path = pending.pop()
+        key = id(before), id(after)
+        if key in seen:
+            continue
+        seen.add(key)
+        if before is not source:
+            yield before, after, path
+        for (_, old), (mode, new) in reversed(tuple(zip(before.links, after.links, strict=True))):
+            if mode is HandleEnum.OVERLAY:
+                pending.append((old, new, (*path, new.unit.identity)))
+
+
+def _check_birth_bindings(view):
+    ancestors = tuple(_live_ancestors(view, view))
+    if not ancestors:
+        return
+    for concept in _instances(view):
+        if _identity(view, concept) != ROOT_CONCEPT_ID:
+            continue
+        selected = _nearest_definitions(view, concept)
+        for _, ancestor, path in ancestors:
+            for actual in _visible_ancestors(view, ancestor, concept):
+                for name, inherited in _nearest_definitions(ancestor, actual).items():
+                    current = selected.get(name)
+                    if current is not None and not _same_binding(current, inherited):
+                        raise NotAcceptable(
+                            "migration_conflict",
+                            f"migration_conflict: {' -> '.join(path)}: {concept}.{name} selects {current.identity}; "
+                            f"live fallback supplies {inherited.identity}",
+                        )

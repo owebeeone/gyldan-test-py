@@ -4,6 +4,7 @@ from uuid import uuid4
 
 import pytest
 from gyldan_core import (
+    Condition,
     HandleEnum,
     MigrationFailed,
     NotAcceptable,
@@ -16,6 +17,7 @@ from gyldan_core import (
 )
 from gyldan_core import PropertyType as T
 from gyldan_core import PropertyValue as V
+from gyldan_core import Test as Predicate
 from gyldan_core.migrations import ValidatorRetention, encode_version
 from gyldan_core.validation import value
 from gyldan_testing import _migration_metadata as metadata
@@ -37,6 +39,41 @@ def _split_proposal(handle, subject):
     return _proposal(
         handle, subject, "split", add=("minutes", "remainder"), drop=("seconds",)
     )
+
+
+def test_secondary_overlay_materializes_migration_and_retains_frozen_view():
+    catalog, root, subject, (record, _), runner = _world()
+    publisher = root.create_handle(HandleEnum.OVERLAY)
+    owner = root.create_handle(HandleEnum.OVERLAY)
+    live = owner.create_handle(links=((owner, HandleEnum.OVERLAY), (publisher, HandleEnum.OVERLAY)))
+    frozen = owner.create_handle(links=((owner, HandleEnum.OVERLAY), (publisher, HandleEnum.COW)))
+    earlier = live.snapshot(committed=True)
+    runner.converters["Split"] = _split
+    prepared, assessed = _assess(publisher, _split_proposal(publisher, subject))
+    assert assessed.complete and assessed.eligible
+    publisher.start_transaction()
+    _stage(publisher, prepared, assessed)
+    publisher.commit()
+
+    read_only = catalog.open(name="reference", read_only=True).get_handle("root")
+    peer = next(handle for handle in read_only.iterator() if handle.get_id() == live.get_id())
+    peer.set_migration_runner(runner)
+    with pytest.raises(NotAllowed, match="migration_requires_write"):
+        peer.get_instance(record).get_property("minutes")
+
+    assert live.get_instance(record).get_property("minutes") == number(2)
+    live.rollback()
+    assert not live.in_transaction()
+    matches = live.find(subject, Condition.leaf("minutes", Predicate.one_of((number(2),))))
+    assert [item.get_instance_id() for item in matches] == [record]
+    live.commit()
+
+    assert earlier.get_instance(record).get_property("seconds") == number(125)
+    assert frozen.get_instance(record).get_property("seconds") == number(125)
+    reopened = catalog.open(name="reference").get_handle("root")
+    receiver = next(handle for handle in reopened.iterator() if handle.get_id() == live.get_id())
+    assert receiver.get_instance(record).get_property("minutes") == number(2)
+    assert not receiver.in_transaction()
 
 
 def test_split_publication_uses_caller_attempt_and_reopens_stored_authority():
@@ -879,10 +916,10 @@ def test_cow_publishes_and_materializes_local_chain_at_its_exact_birth():
         source = migration.get_property("source_schema").value
         target = migration.get_property("target_schema").value
         schemas.append((source, target))
-        assert cow.get_instance(source).get_property("view") == metadata.json_text(
+        assert cow.get_instance(source).get_property("view") == metadata.text(
             encode_version(source_version)
         )
-        assert cow.get_instance(target).get_property("view") == metadata.json_text(
+        assert cow.get_instance(target).get_property("view") == metadata.text(
             encode_version(cow.get_version())
         )
         assert cow.get_version().layers[1:] == parent_birth.layers
@@ -931,7 +968,7 @@ def test_cow_publishes_and_materializes_local_chain_at_its_exact_birth():
     assert receipt.get_property("path") == metadata.json_text(steps)
     assert receipt.get_property("source_schema").value == schemas[0][0]
     assert receipt.get_property("target_schema").value == schemas[-1][1]
-    assert receipt.get_property("source_version") == metadata.json_text(
+    assert receipt.get_property("source_version") == metadata.text(
         encode_version(old)
     )
     for selector in selectors[:-1]:
@@ -1499,8 +1536,8 @@ def test_guarded_overlay_publication_uses_frozen_ancestor_closure(close_at):
     prepared, assessed = _assess(overlay, _note_proposal(overlay, subject))
     assert assessed.eligible
     root_id = root.get_version().layers[0].handle_uuid
-    root_row = next(row for row in prepared._topology if row[0] == root_id)
-    assert root_row[3] == (close_at == "before_birth")
+    assert root_id not in dict(prepared.versions)
+    assert dict(prepared.versions)[overlay.get_id()].ancestor(root_id) == before.ancestor(root_id)
     if close_at == "after_prepare":
         root.close()
     overlay.start_transaction()

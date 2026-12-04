@@ -171,15 +171,17 @@ def test_admitted_assessment_evidence_matches_native_fixture():
     root.commit()
     cow = root.create_handle(HandleEnum.COW)
     assert (subject, value_id, parts_id, record) == tuple(map(uid, (3, 4, 5, 6)))
-    assert root.get_version() == Version((LayerChange(uid(500), 2),))
-    assert cow.get_version() == Version(
-        (LayerChange(uid(7), 0), LayerChange(uid(500), 2))
+    assert root.get_version() == Version.compose(LayerChange(uid(500), 2))
+    assert cow.get_version() == Version.compose(
+        LayerChange(uid(7), 0), ((HandleEnum.COW, root.get_version()),)
     )
     group = PropertyDescriptor(
         uid(100), "group_name", PropertyType.STRING, True, _text("A")
     )
     proposal = replace(
-        _proposal(root, subject, add=(group,), validator_policy=ValidatorRetention.RETAIN_EXISTING),
+        _proposal(
+            root, subject, add=(group,), validator_policy=ValidatorRetention.RETAIN_EXISTING
+        ),
         name="assessed_change",
     )
     prepared = root.prepare_schema_change(proposal)
@@ -229,23 +231,23 @@ def test_admitted_assessment_evidence_matches_native_fixture():
     ]
     # The corresponding Engine test asserts the same canonical read-set,
     # per-binding scan and assessment digests from its own admitted trials.
-    retained_scan = "cc54a2d9ca725e8d462b770b0b42b58b2f6face73b259c6d10bbd10406bb9352"
+    retained_scan = "9995c0aaf926e2406bfe28f647f538a8d5ca2511f3f32a9b1e1b3fbdcf286b5d"
     for assessment, step, target_keys, read_hash, scan_hash, assessment_hash in (
         (
             defaulted,
             uid(9),
             (QueryKey(False), QueryKey("a")),
-            "b7ac3a5d696fdc9075b5e9168630d8959881c89646dc4cb9fe8f7cabe7b7392d",
-            "adf14a3c3ec2707c6c18b732f87809d0e266b1e51850f3b6794b0b04e36742c1",
-            "310f60907993eb01e5cd3203f86cef734e79fdc84467d566ba0ca7156f465488",
+            "2717ed4ad24f55ef1775f2c40d96064cd5fb655dce8583289922f6b8444acca4",
+            "29a0b681bd8680ba2d94bed98291fe79668c0d511c5cf2584d630d6228fe13ac",
+            "79d9614def8128633f9f7b4ad69f8eaac92dacbf11f4c7cf7f1e486cdd15a62d",
         ),
         (
             converted,
             uid(13, counted=True),
             (QueryKey("new"),),
-            "5bb9b58bfbd9a6c24d7c632a35e0edd075f6c9471b388497ab5f24f4eb99afe9",
-            "5426a417617f864733f7daa0e613c97efd89015ce1432db8d64e8d45ff60619d",
-            "283fd69d73d7d8343ea13ba50e35d2416d72bd34ba6062007d1443daaaa19dc0",
+            "94111a5f42c8861ceda3c17df3c096fd696ff7dadae25a549b0d63b32035b034",
+            "3136a1631309975df3e079b340db2a47ca2ee5f3db7958409d52945762222e71",
+            "33f14168dee73075b4ecec095c688275cb78197148c242d5841d35eec11ddcb9",
         ),
     ):
         assert assessment.read_set_digest.hex() == read_hash
@@ -295,7 +297,7 @@ def test_reference_acquisition_attests_only_observed_metadata():
     assert (subject, field_id, record, peer_concept, peer) == tuple(
         map(uid, range(3, 8))
     )
-    assert root.get_version() == Version((LayerChange(uid(500), 2),))
+    assert root.get_version() == Version.compose(LayerChange(uid(500), 2))
     mode = "acquire"
 
     def follow(invocation, old, new):
@@ -314,7 +316,9 @@ def test_reference_acquisition_attests_only_observed_metadata():
         uid(100), "group_name", PropertyType.STRING, True, _text("A")
     )
     proposal = replace(
-        _proposal(root, subject, add=(group,), validator_policy=ValidatorRetention.RETAIN_EXISTING),
+        _proposal(
+            root, subject, add=(group,), validator_policy=ValidatorRetention.RETAIN_EXISTING
+        ),
         name="assessed_change",
         script=PythonMigrationScript(
             source, "Trial", _NATIVE_MANIFEST, sha256(source.encode()).digest()
@@ -353,15 +357,15 @@ def test_reference_acquisition_attests_only_observed_metadata():
     for assessment, read_hash, scan_hash, assessment_hash in (
         (
             acquisitions,
-            "d6a00d711d73833891a941c2060f1dbf14733d12cfe4cbcbcb3245dbce558ebc",
-            "060dadd853a86458f894be0b5d0297a3121bc9d6d0a084293b627105d6b8538e",
-            "77a7c2a3058566be216701dd2acfa12ee07d6307becb9640d563f5435709467b",
+            "6e7b28391ec64ddca201ad1ba722dd59210c444c61f6f5eff98308f74f4d091f",
+            "22a673ea9d59b084154d2c017260ac5a8697ebc8b1170a7f833fdc8353d95d70",
+            "7bddd84932e8e13b60036c7c51f890d79f3e9a9a5f58b21c9f506edd28e38c0c",
         ),
         (
             schemas,
-            "5cbe8930dcf5247410bcf841cd3f94c0f55e88a19afd80ccc8b7ec82f57c1a76",
-            "47a64b1aa9a775063125ab63e1ab3564951edc0d1d5b31f4800f9794d315d280",
-            "47bfa26abdd822c76feb2b741013be59ad5636ae09e28fd89ae8097a1e191783",
+            "ca4b2115ebf065ed529afe3ab5f8c560d496f7817aca49051f5546f3e7ce1c27",
+            "4933e31c3fef510aaaac2e170a7f2847e66b69b2fabf5d9819beef786e7a86b1",
+            "a51bc466ffd059d6d55a4bfdd98f7562b63a667343445ef729e0f2e1c59b1287",
         ),
     ):
         assert assessment.read_set_digest.hex() == read_hash
@@ -576,7 +580,10 @@ def test_retained_validator_issues_block_only_under_repair_policy_or_assignment(
         assert required.complete and not required.eligible and required.blocking_count == 1
         (blocked,) = rows
         assert (blocked.record, blocked.definition, blocked.property, blocked.key) == (
-            issue.record, issue.definition, issue.property, issue.key,
+            issue.record,
+            issue.definition,
+            issue.property,
+            issue.key,
         )
         assert blocked.outcome is issue.outcome and blocked.reason == issue.reason
         assert blocked.blocks_publication
@@ -597,6 +604,42 @@ def test_retained_validator_issues_block_only_under_repair_policy_or_assignment(
     assert rows[0].outcome is MigrationOutcome.CONVERSION_FAILED
     assert rows[0].reason == "validator_failed"
     assert root.get_instance(record).get_property("duration_seconds") == _number(125)
+
+
+def test_default_policy_checks_live_secondary_receiver_and_preserves_frozen_receiver():
+    catalog, storage, root, concept, record = _setup()
+    publisher = root.create_handle(HandleEnum.OVERLAY)
+    owner = root.create_handle(HandleEnum.OVERLAY)
+    live = owner.create_handle(links=((owner, HandleEnum.OVERLAY), (publisher, HandleEnum.OVERLAY)))
+    frozen = owner.create_handle(links=((owner, HandleEnum.OVERLAY), (publisher, HandleEnum.COW)))
+    for receiver in (live, frozen):
+        receiver.start_transaction()
+        receiver.get_instance(record).set_property("duration_seconds", _number(-2))
+        receiver.commit()
+    live_id, live_version = live.get_id(), live.get_version()
+    publisher_id, publisher_version = publisher.get_id(), publisher.get_version()
+
+    reopened = catalog.open(name="trial", read_only=True).get_handle("root")
+    publisher = next(handle for handle in reopened.iterator() if handle.get_id() == publisher_id)
+    original = next(prop for prop in publisher.schema(concept)[concept].properties
+                    if prop.name == "duration_seconds")
+    tightened = replace(
+        original, metadata=(("validator", _text((value >= 0).to_json())),)
+    )
+    proposal = _proposal(publisher, concept, update={"duration_seconds": tightened})
+    attempts = dict(storage._session.owner.attempts)
+    prepared = publisher.prepare_schema_change(proposal)
+    result, rows = _check(publisher, prepared)
+    assert result.complete and not result.eligible and result.blocking_count == 1
+    (issue,) = (row for row in rows if row.blocks_publication)
+    assert (issue.handle, issue.version, issue.record, issue.property) == (
+        live_id, live_version, record, "duration_seconds",
+    )
+    assert issue.reason == "validator_failed" and issue.outcome is MigrationOutcome.REPAIR_REQUIRED
+    assert tuple(publisher.iterator()) == (publisher,)
+    assert storage._session.owner.attempts == attempts
+    assert publisher.get_version() == publisher_version
+    assert frozen.get_instance(record).get_property("duration_seconds") == _number(-2)
 
 
 @pytest.mark.parametrize("policy", tuple(ValidatorRetention))
@@ -886,7 +929,10 @@ def test_empty_overlay_binding_conflicts_and_cow_birth_view_is_retained():
     )
     pinned = dict(prepared.versions)
     parent_birth = cow_fixed.get_version().layers[-1]
-    assert pinned[parent_birth.handle_uuid] == root.at(parent_birth.change_number).get_version()
+    assert parent_birth.handle_uuid not in pinned
+    assert pinned[cow.get_id()].ancestor(parent_birth.handle_uuid) == root.at(
+        parent_birth.change_number
+    ).get_version()
     result, rows = _check(cow, prepared)
     assert result.eligible
     assert rows[0].version == cow_fixed.get_version()
@@ -1040,7 +1086,7 @@ def test_source_reference_stays_old_and_target_reference_uses_one_detached_trial
     assert sorted(invoked) == sorted((first, second))
 
 
-def test_callback_reentry_cancellation_and_unsupported_multi_parent_are_read_only():
+def test_callback_reentry_cancellation_and_multi_parent_assessment_are_read_only():
     catalog, storage, root, concept, record = _setup()
     peer = catalog.open(name="trial").get_handle("root")
     child = root.create_handle(HandleEnum.OVERLAY)
@@ -1085,6 +1131,10 @@ def test_callback_reentry_cancellation_and_unsupported_multi_parent_are_read_onl
     assert not cancelled.complete and not cancelled.eligible
     assert sum(count for _, count in cancelled.counts) == 1
     assert not root.in_transaction() and not peer.in_transaction()
-    root.create_handle(HandleEnum.OVERLAY, parents=(child,))
-    with pytest.raises(NotAcceptable, match="single parent"):
-        root.prepare_schema_change(_proposal(root, concept))
+    joined = root.create_handle(HandleEnum.OVERLAY, parents=(child,))
+    attempts = dict(storage._session.owner.attempts)
+    prepared = root.prepare_schema_change(_proposal(root, concept))
+    assessment, rows = _check(root, prepared)
+    assert assessment.complete and assessment.eligible
+    assert joined.get_id() in {row.handle for row in rows}
+    assert storage._session.owner.attempts == attempts

@@ -13,7 +13,6 @@ from gyldan_core import (
 )
 from gyldan_core import (
     ConceptDescriptor,
-    LayerChange,
     NotAcceptable,
     NotAllowed,
     PropertyDescriptor,
@@ -33,13 +32,12 @@ from gyldan_core.migrations import (
     encode_graph,
     encode_key,
     encode_read,
-    encode_version,
     parse_canonical_json,
 )
 from gyldan_core.values import _key, _text, _uuid
 
 from .schema import _is_a, _parents, _slot, _validate_topology
-from .state import _ABSENT, _identity, _instances, _project, _raw, _slots, _version
+from .state import _ABSENT, _identity, _instances, _open_version, _raw, _slots
 
 MIGRATION = "a9f61e0a-8b79-5df8-b068-10a06b9f4aac"
 SCHEMA = "c786eb11-0858-5841-a29c-1b886245620e"
@@ -50,9 +48,9 @@ _NAMESPACE = UUID("56f5715e-1c28-51b0-9d9a-bc13c4544663")
 _TYPES = frozenset((MIGRATION, SCHEMA, BINDING, APPLIED))
 _FORMAT = {
     MIGRATION: "gyldan.migration.v1",
-    SCHEMA: "gyldan.migration_schema.v1",
-    BINDING: "gyldan.migration_binding.v1",
-    APPLIED: "gyldan.migration_applied.v1",
+    SCHEMA: "gyldan.migration_schema.v2",
+    BINDING: "gyldan.migration_binding.v2",
+    APPLIED: "gyldan.migration_applied.v2",
 }
 
 
@@ -304,9 +302,7 @@ def _digest(value):
 
 
 def _version_value(value):
-    return Version(
-        tuple(LayerChange(_uuid(owner), _decimal(number)) for owner, number in value)
-    )
+    return Version.from_text(value)
 
 
 def _value(raw):
@@ -369,7 +365,7 @@ def snapshot(view, identity, subject):
     graph_text = _field(view, identity, "graph", T.STRING)
     digest = _digest(_field(view, identity, "digest", T.STRING))
     try:
-        version = _version_value(parse_canonical_json(version_text))
+        version = _version_value(version_text)
         graph = tuple(
             ConceptDescriptor(
                 _uuid(item["concept_id"]),
@@ -385,7 +381,6 @@ def snapshot(view, identity, subject):
         if (
             canonical != graph_text.encode()
             or sha256(canonical).digest() != digest
-            or canonical_json(encode_version(version)) != version_text.encode()
         ):
             raise _invalid()
     except (TypeError, ValueError, LookupError, struct.error) as error:
@@ -406,19 +401,9 @@ def _ids(view, identity, name, tx=None):
 
 def view_at(owner, version):
     try:
-        publications = {
-            coord.handle_uuid: owner.units[coord.handle_uuid].envelope.history[
-                coord.change_number
-            ]
-            for coord in version.layers
-        }
-        first = owner.units[version.layers[0].handle_uuid]
-        result = _project(first, publications)
-    except (LookupError, NotAcceptable) as error:
+        return _open_version(owner, version)
+    except (LookupError, NotAcceptable, NotThere) as error:
         raise NotAcceptable("migration_dependency_missing") from error
-    if _version(result) != version:
-        raise NotAcceptable("migration_dependency_missing")
-    return result
 
 
 def heads(view, actual, tx=None):
@@ -553,9 +538,7 @@ def binding(view, edge, owner_id):
     target = snapshot(
         view, _field(view, identity, "target_schema", T.CONCEPT_INSTANCE), edge.subject
     )
-    expected = _version_value(
-        parse_canonical_json(_field(view, identity, "source_version", T.STRING))
-    )
+    expected = _version_value(_field(view, identity, "source_version", T.STRING))
     if expected != source.anchor:
         raise _invalid()
     return source, target
@@ -649,11 +632,7 @@ def receipt(view, identity, target_schema, tx=None):
     if kind == "converted":
         source = _field(view, pointer.value, "source_schema", T.CONCEPT_INSTANCE, tx)
         _require_record(view, source, SCHEMA, tx)
-        version = _version_value(
-            parse_canonical_json(
-                _field(view, pointer.value, "source_version", T.STRING, tx)
-            )
-        )
+        version = _version_value(_field(view, pointer.value, "source_version", T.STRING, tx))
         if version.layers[0].handle_uuid != unit.identity:
             raise _invalid()
     return pointer.value, kind, path, reads

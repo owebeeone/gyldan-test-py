@@ -5,6 +5,7 @@ from dataclasses import dataclass, field, replace
 from hashlib import sha256
 
 from gyldan_core import (
+    HandleEnum,
     MigrationFailed,
     NotAcceptable,
     NotAllowed,
@@ -73,8 +74,10 @@ from .state import (
     _captured_closed,
     _identity,
     _instances,
-    _project,
     _raw,
+    _replace_live,
+    _slot_winner,
+    _subviews,
     _Transaction,
     _version,
 )
@@ -244,63 +247,60 @@ def _runtime_identity(runner, expected_manifest):
     return digest
 
 
-def _capture_views(handle, *, include_retained=True, require_single_parent=False):
+def _capture_views(handle, *, include_retained=True):
+    resolved = {}
     if handle._fixed is not None:
         base = handle._fixed
     elif handle._storage._session.stale and handle._tx is not None:
         base = handle._tx.base
     else:
-        base = _capture(handle._unit)
+        base = _capture(handle._unit, resolved)
     scans = {handle._unit.identity: (base, False)}
     if (
         handle._fixed is None
         and not handle._storage._session.stale
         and not handle._unit.closed
     ):
-        pending = list(handle._unit.children)
+        units = handle._storage._session.owner.units.values()
+        followers = {}
+        for unit in units:
+            for link in unit.links:
+                followers.setdefault(link.birth.unit, []).append((unit, link.mode))
+        pending = [(handle._unit, True)]
+        reachability = {}
         while pending:
-            unit = pending.pop()
-            retained_cow = unit.mode.value == "cow"
-            if retained_cow and not include_retained:
+            unit, live = pending.pop()
+            if unit in reachability and (reachability[unit] or not live):
                 continue
-            if require_single_parent and len(unit.parents) > 1:
-                raise NotAcceptable(
-                    "migration_conflict", "migration requires a single parent"
-                )
-            scans[unit.identity] = (_capture(unit), retained_cow)
-            if not retained_cow:
-                pending.extend(unit.children)
+            reachability[unit] = live
+            for receiver, mode in followers.get(unit, ()):
+                propagates = live and mode is HandleEnum.OVERLAY
+                if propagates or include_retained:
+                    pending.append((receiver, propagates))
+        for receiver, live in reachability.items():
+            if receiver is not handle._unit:
+                scans[receiver.identity] = (_capture(receiver, resolved), not live)
     return base, scans
 
 
 def _capture_topology(handle, *, include_retained=True):
     """Capture topology and immutable committed publications under the owner lock."""
-    base, scans = _capture_views(
-        handle, include_retained=include_retained, require_single_parent=True
-    )
-    publications = {unit.identity: pub for unit, pub in base}
+    base, scans = _capture_views(handle, include_retained=include_retained)
     topology = {}
     captured_closed = _captured_closed(base)
 
     def remember(view, closed):
-        unit = view[0][0]
-        if len(unit.parents) > 1:
-            raise NotAcceptable(
-                "migration_conflict", "migration requires a single parent"
-            )
-        topology[unit.identity] = (
-            unit.identity,
-            unit.parents[0].identity if unit.parents else None,
-            "root" if unit.mode is None else unit.mode.value,
-            closed,
-            _version(view),
-        )
+        identity = view.unit.identity
+        topology.setdefault(identity, (identity, closed, _version(view)))
 
-    for unit, _ in base:
-        remember(_project(unit, publications), unit.identity in captured_closed)
-    for view, _ in scans.values():
+    for view in _subviews((base,), live_only=True):
+        remember(view, view.unit.identity in captured_closed)
+    for view, retained in scans.values():
         if view is not base:
-            remember(view, view[0][0].closed)
+            remember(view, view.unit.closed)
+        if not retained:
+            for ancestor in _subviews((view,), live_only=True):
+                remember(ancestor, ancestor.unit.closed)
     return base, scans, tuple(topology[key] for key in sorted(topology))
 
 
@@ -402,9 +402,8 @@ def _prepare(handle, proposal):
                 _Binding(source, source, snapshot, snapshot, retained_cow=True)
             )
             continue
-        target = tuple(
-            (unit, publication if unit is handle._unit else current)
-            for unit, current in source
+        target = _replace_live(
+            source, handle._unit, lambda node: replace(node, publication=publication)
         )
         conflicts, unreadable = (), None
         if identity == handle._unit.identity:
@@ -453,7 +452,7 @@ def _prepare(handle, proposal):
         proposal,
         proposal_digest(proposal),
         canonical_digest(encode_topology(topology)),
-        tuple((identity, version) for identity, _, _, _, version in topology),
+        tuple((identity, version) for identity, _, version in topology),
         handle._migration_issuer,
         owner.identity,
         owner.database_uuid,
@@ -467,11 +466,11 @@ def _prepare(handle, proposal):
 
 
 def _origin_slot(view, slot):
-    for unit, publication in view:
-        if slot in publication.slots:
-            value = publication.slots[slot][-1][1]
-            return None if value is _DELETED else value, ["layer", unit.identity]
-    return None, None
+    winner = _slot_winner(view, slot)
+    if winner is None:
+        return None, None
+    node, (_, value) = winner
+    return None if value is _DELETED else value, ["layer", node.unit.identity]
 
 
 def _visible_record(view, identity, tx=None):

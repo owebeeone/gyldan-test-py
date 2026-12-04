@@ -1,5 +1,7 @@
 """Prepare dependency-complete parent effects before one atomic publication."""
 
+from dataclasses import replace
+
 from gyldan_core import (
     AllKeysEnum,
     NotAcceptable,
@@ -49,7 +51,7 @@ def _merge(child, keys, *, parent=None):
         if not unit.writer.acquire(blocking=False):
             for held in reversed(acquired):
                 held.writer.release()
-            raise WriterBusy("writer_busy")
+            raise WriterBusy("writer_busy", unit.identity)
         acquired.append(unit)
     parent_reserved = True
     try:
@@ -189,7 +191,7 @@ def _merge(child, keys, *, parent=None):
             for slot, value in candidate.edits.items():
                 if value is not _DELETED:
                     _validate_assignment(tx.base, slot, value, candidate)
-            parent._tx = candidate
+            parent._tx = replace(candidate, merge_source=view)
             return parent._commit_guarded(held_units=acquired)
         except BaseException:
             if parent._tx is not None:

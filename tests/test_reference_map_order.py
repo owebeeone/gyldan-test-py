@@ -1,10 +1,12 @@
 from contextlib import contextmanager
 from dataclasses import replace
+from unittest.mock import patch
 
 import pytest
 from gyldan_core import (
     HandleEnum,
     NotAllowed,
+    NotThere,
     PropertyKey,
     PropertyType,
     PropertyValue,
@@ -29,6 +31,14 @@ def transaction(handle):
         raise
     else:
         handle.commit()
+
+
+@contextmanager
+def legacy_schema_transaction(handle):
+    # Seed bindings written before the ordinary schema guard was introduced.
+    with patch("gyldan_testing._migration_publication._check_ordinary_fallback", return_value=False):
+        with transaction(handle):
+            yield
 
 
 def _collection(root, name, *, shape="list", keys=(), install=False):
@@ -79,7 +89,7 @@ def test_inherited_attachment_moves_keep_the_activation_and_its_proof(activation
             _shape(root, definition, "map")
     over = root.create_handle(HandleEnum.OVERLAY)
     if activation == "overlay":
-        with transaction(over):
+        with legacy_schema_transaction(over):
             _shape(over, definition, "map")
     fixed = over.snapshot(committed=True)
     address = (record, "items")
@@ -105,7 +115,7 @@ def test_inherited_attachment_moves_keep_the_activation_and_its_proof(activation
         over = over.create_handle(HandleEnum.OVERLAY)
         move(over)
     _, another = _collection(root, "ReplacementOwner", shape="map")
-    with transaction(root):
+    with legacy_schema_transaction(root):
         root.get_instance(subject).set_keyed_property(
             "properties", "items", value(another, PropertyType.CONCEPT_INSTANCE)
         )
@@ -145,9 +155,11 @@ def test_schema_link_move_respects_an_explicitly_older_ancestor():
         root.get_instance(subject).set_keyed_property("properties", "items", reference)
     with transaction(over):
         over.get_instance(subject).move_map_entry_to_end("properties", "items", reference)
-    selected = Version((over.get_version().layers[0], *earlier.layers))
+    selected = Version.compose(over.get_version().layers[0], ((HandleEnum.OVERLAY, earlier),))
     assert _order(over, record) == ("a", "z")
-    assert _order(over.at(selected), record) == ("z", "a")
+    with pytest.raises(NotThere, match="version"):
+        over.at(selected)
+    assert _order(over.at(0), record) == ("z", "a")
 
 
 @pytest.mark.parametrize("scenario", (
@@ -162,7 +174,7 @@ def test_late_list_entry_keeps_position_until_its_incarnation_ends(scenario):
     copy = scenario in ("copy-rebind", "same-commit-copy")
     publisher = root.create_handle(HandleEnum.OVERLAY) if copy else root
     over = publisher.create_handle(HandleEnum.OVERLAY)
-    with transaction(over):
+    with legacy_schema_transaction(over):
         _shape(over, definition, "map")
     with transaction(over):
         over.get_instance(subject).move_map_entry_to_end(
@@ -187,7 +199,7 @@ def test_late_list_entry_keeps_position_until_its_incarnation_ends(scenario):
         with transaction(publisher):
             publisher.get_instance(record).set_keyed_property("items", 1, value(11))
     pre_rebind = over.snapshot(committed=True)
-    with transaction(publisher):
+    with legacy_schema_transaction(publisher):
         if scenario == "same-commit-copy":
             publisher.get_instance(record).set_keyed_property("items", 1, value(11))
         if scenario in ("convert", "empty-convert"):
@@ -223,7 +235,7 @@ def test_join_owns_its_map_across_a_shared_ancestor_conversion():
     left = root.create_handle(HandleEnum.OVERLAY)
     right = root.create_handle(HandleEnum.OVERLAY)
     joined = left.create_handle(HandleEnum.OVERLAY, parents=(right,))
-    with transaction(joined):
+    with legacy_schema_transaction(joined):
         _shape(joined, definition, "map")
     with transaction(joined):
         joined.get_instance(subject).move_map_entry_to_end(
@@ -257,7 +269,7 @@ def test_historical_overlay_can_use_earlier_lower_activation_after_rebind(tombst
     _, replacement = _collection(root, "MixedMapReplacement", shape=replacement_shape)
     subject = root.get_concept("MixedLateActivation").get_instance_id()
     over = root.create_handle(HandleEnum.OVERLAY)
-    with transaction(over):
+    with legacy_schema_transaction(over):
         _shape(over, definition, "map")
     reference = value(definition, PropertyType.CONCEPT_INSTANCE)
     with transaction(over):
@@ -287,12 +299,12 @@ def test_historical_overlay_can_use_earlier_lower_activation_after_rebind(tombst
             over.get_instance(record).remove_keyed_property("items", 1)
         else:
             over.get_instance(subject).move_map_entry_to_end("properties", "items", reference)
-    with transaction(root):
+    with legacy_schema_transaction(root):
         root.get_instance(subject).set_keyed_property(
             "properties", "items", value(replacement, PropertyType.CONCEPT_INSTANCE)
         )
     assert older.layers[0].change_number < over.get_version().layers[0].change_number
-    newer = Version((older.layers[0], *root.get_version().layers))
+    newer = Version.compose(older.layers[0], ((HandleEnum.OVERLAY, root.get_version()),))
     survivor = tuple(row for row in expected if not tombstone or row[0] != 1)
     assert placements(over) == survivor
     assert placements(over.at(older)) == placements(over.at(newer)) == expected
@@ -302,7 +314,7 @@ def test_historical_overlay_can_use_earlier_lower_activation_after_rebind(tombst
             item.remove_keyed_property("items", 1)
         with transaction(root):
             item.set_keyed_property("items", 1, value(41))
-        replaced = Version((older.layers[0], *root.get_version().layers))
+        replaced = Version.compose(older.layers[0], ((HandleEnum.OVERLAY, root.get_version()),))
         current = placements(over.at(replaced))
         changed, = [row for row in current if row[0] == 1]
         assert changed[:2] == late[:2] and changed[2] != late[2] and changed[3] != late[3]
@@ -315,7 +327,7 @@ def test_overlay_adopts_a_late_list_entry_without_changing_its_effective_positio
     root = MemoryStorage().get_handle("main")
     record, definition = _collection(root, "LateList", keys=(0,))
     child = root.create_handle(HandleEnum.OVERLAY)
-    with transaction(child):
+    with legacy_schema_transaction(child):
         _shape(child, definition, "map")
     with transaction(root):
         root.get_instance(record).set_keyed_property("items", 1, value(2))
@@ -347,10 +359,10 @@ def test_overlay_adopts_a_late_list_entry_without_changing_its_effective_positio
     with transaction(child):
         child.get_instance(record).set_keyed_property("items", 99, value(5))
     committed, _ = child._read()
-    unit, publication = committed[0]
+    publication = committed.publication
     positions = dict(publication.positions)
     positions[malformed_slot] = replace(positions[malformed_slot], authored=None)
-    damaged = ((unit, replace(publication, positions=positions)), *committed[1:])
+    damaged = replace(committed, publication=replace(publication, positions=positions))
     with pytest.raises(NotAllowed, match="inconsistent_state"):
         map_order.effective_position(damaged, malformed_slot)
 
@@ -367,6 +379,7 @@ def test_empty_activation_requires_the_live_overlay_writer_to_finish(detached):
         subject = root.get_concept("TemporaryDefinitionOwner").get_instance_id()
         with transaction(root):
             root.get_instance(subject).remove_keyed_property("properties", "items")
+            root.get_concept("EmptyActivation").remove_keyed_property("properties", "items")
     child.start_transaction()
     if detached:
         subject = child.get_concept("EmptyActivation").get_instance_id()
@@ -394,7 +407,7 @@ def test_overlay_activation_ranks_follow_even_a_shadowed_final_slot():
     _, alternate = _collection(root, "AlternateList")
     subject = root.get_concept("ShadowedList").get_instance_id()
     child = root.create_handle(HandleEnum.OVERLAY)
-    with transaction(child):
+    with legacy_schema_transaction(child):
         child.get_instance(subject).set_keyed_property(
             "properties", "items", value(alternate, PropertyType.CONCEPT_INSTANCE)
         )
@@ -405,7 +418,7 @@ def test_overlay_activation_ranks_follow_even_a_shadowed_final_slot():
             root.get_instance(record).set_keyed_property("items", key, value(key))
         with transaction(root):
             root.get_instance(record).remove_keyed_property("items", key)
-    with transaction(root):
+    with legacy_schema_transaction(root):
         root.get_instance(record).set_keyed_property("items", 1, value(100))
         _shape(root, alternate, "map")
     parent, _ = root._read()
@@ -458,7 +471,7 @@ def test_joined_activation_keeps_lower_scope_placement_and_captures():
         right.get_instance(record).set_keyed_property("items", 7, value(7))
 
     def activate(handle):
-        with transaction(handle):
+        with legacy_schema_transaction(handle):
             handle.get_instance(definition).set_property(
                 "shape", value("map", PropertyType.STRING)
             )

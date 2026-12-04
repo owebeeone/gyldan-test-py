@@ -4,7 +4,6 @@ from collections import defaultdict
 from dataclasses import replace
 
 from gyldan_core import (
-    HandleEnum,
     NotAcceptable,
     NotAllowed,
     PropertyType,
@@ -78,17 +77,16 @@ def managed(source, target, actual, candidate=None):
 
 
 def _live_units(view):
-    for unit, _ in view:
-        yield unit
-        if unit.mode is HandleEnum.COW:
-            break
+    from .state import _subviews
+
+    return (node.unit for node in _subviews((view,), live_only=True))
 
 
 def _pin(child, parent, source, target, held):
     units = set(_live_units(source)) | set(_live_units(target))
     for unit in sorted(units - set(held), key=lambda unit: unit.identity):
         if not unit.writer.acquire(blocking=False):
-            raise WriterBusy("writer_busy")
+            raise WriterBusy("writer_busy", unit.identity)
         held.append(unit)
     owner = parent._storage._session.owner
     with owner.lock:
@@ -524,8 +522,6 @@ def project(child, parent, source, candidate, selected, held, *, all_fields):
     }
     if not affected and not created:
         return candidate
-    if any(len(unit.parents) > 1 for unit, _ in (*source, *target)):
-        raise NotAcceptable("migration_conflict")
     _pin(child, parent, source, target, held)
 
     child_capture = ReadCapture(child, source, None, transient=True, placement_role="import")

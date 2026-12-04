@@ -21,9 +21,11 @@ retain their kinds, and a wrapped no-key selector retains scalar semantics.
 
 - One immutable publication history per unit, with append-ordered slot events
   and standard-library bisect lookup; no B+ tree/dictionary backend choice.
-- Per-unit change counters and complete ancestry `Version` values. Transactions
-  pin their starting parent view; COW children pin their creation-time ancestry,
-  while overlays capture current ancestry between operations.
+- Per-unit change counters and graph-shaped `Version` values. Transactions pin
+  their starting capture. COW links retain their creation-time captures and
+  overlay links follow live ancestry between operations. Only the first parent
+  lists the child. Outside the receiver's local writes, slot reads select the
+  causally maximal write and use ordered links to break ties.
 - Private changed-slot staging, tombstones, rollback, no-change commits and
   preparation-before-publication. Store properties are unit-local and historical.
 - UUID identities, injectable deterministic ID generation, shared built-in
@@ -32,9 +34,14 @@ retain their kinds, and a wrapped no-key selector retains scalar semantics.
 - Schema stored as ordinary properties, inherited definitions with diamond
   deduplication, cycle/conflict checks, shared definition revision, required/default
   reads and atomic builders/helpers.
-- Full/selected child-to-parent merge with recursive creation/reference
-  dependencies, retained IDs and one atomic destination commit. Selected merges
-  can restore an inherited COW value over a newer parent value.
+- Full and selected child-to-parent merge with recursive creation/reference
+  dependencies, retained IDs and one atomic destination commit. A child with
+  several parents requires an explicit direct destination. Selected merges can
+  restore an inherited COW value over a newer parent value. The destination
+  records the captured source as causal evidence.
+- Selected-layer history is bounded by the branch occurrence. Effective history
+  replays source changes at captured birth and transaction boundaries and retains
+  its reconstruction in immutable receiver-bound entries.
 - Scan evaluation of the Core Py condition tree, exact integer/real comparisons,
   NaN nonmatches, distinct absence/null/null-reference, typed keyed selectors and
   owned recursive schema metadata. Predicates see staged values; class metadata

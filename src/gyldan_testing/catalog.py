@@ -119,7 +119,7 @@ class MemoryCatalog(DatabaseCatalog):
                 raise NotThere("handle")
             unit = matches[0]
             if not unit.writer.acquire(blocking=False):
-                raise WriterBusy("writer_busy")
+                raise WriterBusy("writer_busy", unit.identity)
         try:
             yield
         finally:

@@ -49,12 +49,17 @@ from .state import (
     _ABSENT,
     _DELETED,
     _frozen,
+    _historical,
     _identity,
     _instances,
     _migration_authority,
     _raw,
+    _replace_live,
+    _replace_occurrence,
+    _subviews,
     _Transaction,
     _version,
+    _within,
 )
 
 
@@ -82,10 +87,27 @@ def _compatible_tail(before, after):
 
 
 def _at_or_before(left, right):
-    numbers = {item.handle_uuid: item.change_number for item in right.layers}
-    return all(
-        numbers.get(item.handle_uuid, -1) >= item.change_number for item in left.layers
-    )
+    required, selected = left.graph.nodes, right.graph.nodes
+    seen = {}
+
+    def admits(need, have):
+        key = need, have
+        if key not in seen:
+            earlier, later = required[need], selected[have]
+            seen[key] = (
+                earlier.handle == later.handle and earlier.change <= later.change
+                and len(earlier.links) == len(later.links)
+                and all(
+                    old.mode == new.mode and (
+                        left.subview(old.target) == right.subview(new.target) if old.mode
+                        else admits(old.target, new.target)
+                    )
+                    for old, new in zip(earlier.links, later.links, strict=True)
+                )
+            )
+        return seen[key]
+
+    return any(admits(len(required) - 1, index) for index in range(len(selected)))
 
 
 def _schema_identity(view, actual, tx):
@@ -351,7 +373,7 @@ def _step_cutoff(owner, view, layer, step):
         ):
             raise NotAcceptable("migration_dependency_missing")
         return source, target, metadata.view_at(owner, source.anchor), True
-    if _at_or_before(step.edge.target.anchor, _version(unit.initial_parent)):
+    if _at_or_before(step.edge.target.anchor, _historical(unit, unit.envelope.history[0]).version):
         return None
     return step.edge.source, step.edge.target, layer, False
 
@@ -379,7 +401,9 @@ def _had_local_input(cutoff, record, actual, step):
 
 
 def _source_observation_changed(captured, row):
-    ancestor = captured[1:]
+    ancestor = replace(captured, publication=replace(
+        captured.publication, created={}, slots={}, positions={}, binding_links={}
+    ))
     actual = _identity(captured, row.record)
     if actual != _identity(ancestor, row.record):
         return True
@@ -421,8 +445,7 @@ def _already_current(owner, view, tx, record, actual, steps):
     step = steps[-1]
     authority = _migration_authority(view, tx)
     cutoffs = {}
-    for index in range(len(view)):
-        layer = view[index:]
+    for index, layer in enumerate(_subviews((view,))):
         binding = _resolve_binding(authority, step.edge, layer)
         applied = metadata.receipt(
             layer, record, binding.target.id, tx if not index else None
@@ -445,8 +468,8 @@ def _already_current(owner, view, tx, record, actual, steps):
             return _inherited_observations_match(reads, path, layer, record, cutoffs)
         # Only local data present in the approved source capture can block
         # an inherited receipt. An ordinary target edit stays in its epoch.
-        if len(layer) == 1:
-            break
+        if not layer.links:
+            continue
         for prior in steps:
             cutoff = _step_cutoff(owner, authority, layer, prior)
             if cutoff is not None:
@@ -456,16 +479,28 @@ def _already_current(owner, view, tx, record, actual, steps):
     return False
 
 
-def _receiving_source(owner, view, anchor):
+def _receiving_source(owner, view, anchor, *, zero_descendants=False):
     if not _at_or_before(anchor, _version(view)):
         raise NotAcceptable("migration_dependency_missing")
     source = metadata.view_at(owner, anchor)
-    offset = len(view) - len(source)
-    if offset < 0 or tuple(unit for unit, _ in view[offset:]) != tuple(
-        unit for unit, _ in source
-    ):
+
+    def choose(node):
+        if not _within(source, node):
+            raise NotAcceptable("migration_dependency_missing")
+        return source if source != node else node
+
+    if any(node.unit is source.unit for node in _subviews((view,), live_only=True)):
+        return _replace_live(view, source.unit, choose, zero_descendants=zero_descendants)
+    # A receiver born into an already migrated frozen view may still require
+    # the approved earlier source to convert its inherited physical records.
+    # Change only the detached read, leaving the receiver's birth pin intact.
+    admitting = {node.version: node for node in _subviews((view,)) if _within(source, node)}
+    if len(admitting) != 1:
         raise NotAcceptable("migration_dependency_missing")
-    return view[:offset] + source
+    selected = next(iter(admitting.values()))
+    if selected == source:
+        return view
+    return _replace_occurrence(view, selected, source, zero_descendants=zero_descendants)
 
 
 def _suffixed(owner, view, tx, record, actual, path):
@@ -496,7 +531,7 @@ def _suffixed(owner, view, tx, record, actual, path):
             # Receiving projections can prepend newer local data. A record in
             # such a layer could not have existed when the edge was applied.
             if not _at_or_before(
-                step.target.anchor, _version(record_owner.initial_parent)
+                step.target.anchor, _historical(record_owner, record_owner.envelope.history[0]).version
             ):
                 raise NotAcceptable("migration_dependency_missing")
             continue
@@ -589,7 +624,7 @@ def _receipt_edits(owner_id, attached, tx, *, final=None):
         ])
     writes = ["gyldan.migration.ordered_patch.v1", writes, witnesses]
     fields = {
-        "format": metadata.text("gyldan.migration_applied.v1"),
+        "format": metadata.text("gyldan.migration_applied.v2"),
         "owner_uuid": metadata.text(owner_id),
         "record_uuid": metadata.text(materialized.record),
         "concept": metadata.reference(materialized.actual),
@@ -602,7 +637,7 @@ def _receipt_edits(owner_id, attached, tx, *, final=None):
     }
     if materialized.source is not None:
         fields["source_schema"] = metadata.reference(materialized.source.id)
-        fields["source_version"] = metadata.json_text(
+        fields["source_version"] = metadata.text(
             encode_version(materialized.source_version)
         )
     if materialized.runtime is not None:
@@ -733,8 +768,6 @@ class ReadCapture:
     def _path_for(self, actual):
         if actual not in self._paths:
             path = _path(self.authority, actual)
-            if path and any(len(unit.parents) > 1 for unit, _ in self.view):
-                raise NotAcceptable("migration_conflict")
             earlier = set()
             for step in path:
                 source = self._verify_epoch(step.source)
@@ -926,12 +959,7 @@ class ReadCapture:
         return result
 
     def _receiving_target(self, anchor):
-        exact = _receiving_source(self.owner, self.view, anchor)
-        boundary = len(exact) - len(anchor.layers)
-        # Keep receiver identities while excluding data written in layers
-        # created after this target epoch.
-        prefix = tuple((unit, unit.envelope.history[0]) for unit, _ in exact[:boundary])
-        return prefix + exact[boundary:]
+        return _receiving_source(self.owner, self.view, anchor, zero_descendants=True)
 
     def _run(self, record, actual, path, *, prefix_only=False, merge_source=None, projected_source=None):
         source = (
