@@ -178,7 +178,10 @@ def test_admitted_assessment_evidence_matches_native_fixture():
     group = PropertyDescriptor(
         uid(100), "group_name", PropertyType.STRING, True, _text("A")
     )
-    proposal = replace(_proposal(root, subject, add=(group,)), name="assessed_change")
+    proposal = replace(
+        _proposal(root, subject, add=(group,), validator_policy=ValidatorRetention.RETAIN_EXISTING),
+        name="assessed_change",
+    )
     prepared = root.prepare_schema_change(proposal)
     defaulted, rows = _check(root, prepared)
     assert defaulted.eligible and [row.outcome for row in rows] == [
@@ -211,6 +214,7 @@ def test_admitted_assessment_evidence_matches_native_fixture():
             remove=("parts",),
             add=(group, parts),
             update={"value": tightened},
+            validator_policy=ValidatorRetention.RETAIN_EXISTING,
         ),
         name="assessed_change",
         script=PythonMigrationScript(
@@ -310,7 +314,7 @@ def test_reference_acquisition_attests_only_observed_metadata():
         uid(100), "group_name", PropertyType.STRING, True, _text("A")
     )
     proposal = replace(
-        _proposal(root, subject, add=(group,)),
+        _proposal(root, subject, add=(group,), validator_policy=ValidatorRetention.RETAIN_EXISTING),
         name="assessed_change",
         script=PythonMigrationScript(
             source, "Trial", _NATIVE_MANIFEST, sha256(source.encode()).digest()
@@ -553,7 +557,8 @@ def test_retained_validator_issues_block_only_under_repair_policy_or_assignment(
         original, metadata=(("validator", _text((value > 125).to_json())),)
     )
     proposal = _proposal(root, concept, update={"duration_seconds": tightened})
-    retained, rows = _check(root, root.prepare_schema_change(proposal))
+    opt_in = replace(proposal, validator_policy=ValidatorRetention.RETAIN_EXISTING)
+    retained, rows = _check(root, root.prepare_schema_change(opt_in))
     assert retained.eligible and retained.blocking_count == 0
     (issue,) = rows
     assert (issue.record, issue.definition, issue.property, issue.key) == (
@@ -565,15 +570,27 @@ def test_retained_validator_issues_block_only_under_repair_policy_or_assignment(
     assert not issue.blocks_publication and issue.reason == "validator_failed"
     assert issue.outcome is MigrationOutcome.REPAIR_REQUIRED
     strict = replace(proposal, validator_policy=ValidatorRetention.REQUIRE_REPAIR)
-    required, rows = _check(root, root.prepare_schema_change(strict))
-    assert required.complete and not required.eligible and rows[0].blocks_publication
+    assert proposal == strict
+    for candidate in (proposal, strict):
+        required, rows = _check(root, root.prepare_schema_change(candidate))
+        assert required.complete and not required.eligible and required.blocking_count == 1
+        (blocked,) = rows
+        assert (blocked.record, blocked.definition, blocked.property, blocked.key) == (
+            issue.record, issue.definition, issue.property, issue.key,
+        )
+        assert blocked.outcome is issue.outcome and blocked.reason == issue.reason
+        assert blocked.blocks_publication
 
     def write_same_value(invocation, old, new):
         new.set("duration_seconds", old.get("duration_seconds"))
 
     root.set_migration_runner(_Runner(write_same_value))
     explicit = _proposal(
-        root, concept, update={"duration_seconds": tightened}, convert=True
+        root,
+        concept,
+        update={"duration_seconds": tightened},
+        convert=True,
+        validator_policy=ValidatorRetention.RETAIN_EXISTING,
     )
     failed, rows = _check(root, root.prepare_schema_change(explicit))
     assert failed.complete and not failed.eligible
