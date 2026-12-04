@@ -62,6 +62,11 @@ def _matches(value, test):
         return True
     if test.kind in (TK.EQUAL, TK.IN):
         return any(_equal(value, other) for other in test.values)
+    if test.kind is TK.SUBSTRING:
+        (needle,) = test.values
+        return (
+            value.property_type is needle.property_type and needle.value in value.value
+        )
     if _nan(value) or value.property_type in (T.NULL, T.CONCEPT_INSTANCE):
         return False
     for bound, lower in ((test.lower, True), (test.upper, False)):
@@ -100,19 +105,40 @@ def _evaluate(condition, identity, view, tx):
     return value is not _ABSENT and _matches(value, condition.test)
 
 
-_ORDER_FAMILY = {T.NUMBER: "numeric", T.BIGINT: "numeric", T.STRING: "string",
-                 T.BOOLEAN: "boolean"}
+_ORDER_FAMILY = {
+    T.NUMBER: "numeric",
+    T.BIGINT: "numeric",
+    T.STRING: "string",
+    T.BOOLEAN: "boolean",
+    T.BYTES: "bytes",
+}
 
 
-def _validate_ordered_condition(condition, definitions):
-    if condition.kind is not CK.LEAF:
+def _condition_leaves(condition):
+    if condition.kind is CK.LEAF:
+        yield condition
+    else:
         for part in condition.children:
-            _validate_ordered_condition(part, definitions)
-        return
+            yield from _condition_leaves(part)
+
+
+def _validate_condition_leaf(condition, definitions):
     definition = definitions.get(condition.look.property_name)
     if definition is None:
         raise NotAcceptable("wrong_value_kind")
     test = condition.test
+    if test.kind is TK.SUBSTRING:
+        shape = dict(definition.metadata).get("shape")
+        shape = "scalar" if shape is None else shape.value
+        if condition.look.kind is LK.SINGLE and shape == "scalar":
+            kind = definition.property_type
+        elif condition.look.kind is LK.ENTRY and shape in ("list", "map"):
+            kind = _entry_type(definition)
+        else:
+            raise NotAcceptable("invalid_condition")
+        if kind not in (T.UNKNOWN, test.values[0].property_type):
+            raise NotAcceptable("wrong_value_kind")
+        return
     bounds = (bound.value for bound in (test.lower, test.upper) if bound is not None)
     if test.kind is TK.RANGE and definition.property_type is T.CONCEPT_INSTANCE:
         raise NotAcceptable("unordered_condition_range")
@@ -288,8 +314,15 @@ def _query(handle, concept, condition, order=()):
     capture = handle._read_capture() if order else None
     view, tx = (capture.view, capture.tx) if capture is not None else handle._read()
     _require_concept(view, concept, tx)
-    if order:
-        _validate_ordered_condition(condition, _definitions(view, concept, tx))
+    leaves_to_validate = tuple(
+        leaf
+        for leaf in _condition_leaves(condition)
+        if order or leaf.test.kind is TK.SUBSTRING
+    )
+    if leaves_to_validate:
+        definitions = _definitions(view, concept, tx)
+        for leaf in leaves_to_validate:
+            _validate_condition_leaf(leaf, definitions)
     by_concept = {}
     for identity in _instances(view, tx):
         actual = _identity(view, identity, tx)

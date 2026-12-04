@@ -322,6 +322,11 @@ def _value(raw):
         return V(_decimal(data), T.NUMBER)
     if tag == "real":
         return V(struct.unpack(">d", bytes.fromhex(data))[0], T.NUMBER)
+    if tag == "bytes":
+        value = bytes.fromhex(data)
+        if data != value.hex():
+            raise _invalid()
+        return V(value, T.BYTES)
     return V(
         data,
         {"text": T.STRING, "boolean": T.BOOLEAN, "reference": T.CONCEPT_INSTANCE}[tag],

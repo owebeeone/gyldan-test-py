@@ -1,4 +1,5 @@
 from dataclasses import replace
+from json import loads
 from uuid import uuid4
 
 import pytest
@@ -14,6 +15,7 @@ from gyldan_core import (
     WriterBusy,
 )
 from gyldan_core import PropertyType as T
+from gyldan_core import PropertyValue as V
 from gyldan_core.migrations import ValidatorRetention, encode_version
 from gyldan_core.validation import value
 from gyldan_testing import _migration_metadata as metadata
@@ -170,6 +172,46 @@ def test_default_only_publication_and_strict_validator_refusal():
     assert root.get_instance(identity).get_property_or("group") is None
     root.commit()
     assert objects.get(identity).group == "team" and not root.in_transaction()
+
+
+def test_bytes_defaults_reopen_from_canonical_migration_metadata():
+    catalog, root, subject, _, _ = _world()
+    current = root.schema(subject)[subject]
+    defaults = {"empty_payload": V(b"", T.BYTES), "payload": V(b"\x00\xaf\xff", T.BYTES)}
+    fields = tuple(
+        PropertyDescriptor(str(uuid4()), name, T.BYTES, False, default)
+        for name, default in defaults.items()
+    )
+    proposal = replace(
+        _split_proposal(root, subject),
+        target_graph=(replace(current, properties=(*current.properties, *fields)),),
+        script=None,
+    )
+    prepared, assessed = _assess(root, proposal)
+    assert assessed.eligible
+    root.start_transaction()
+    _stage(root, prepared, assessed)
+    root.commit()
+
+    reopened = catalog.open(name="reference").get_handle("root")
+    step = reopened.get_instance(subject).get_property("migration_head").value
+    target = reopened.get_instance(step).get_property("target_schema").value
+    graph = loads(reopened.get_instance(target).get_property("graph").value)
+    encoded = {
+        field["name"]: field["default_value"]
+        for concept in graph
+        for field in concept["properties"]
+        if field["name"] in defaults
+    }
+    assert encoded == {"empty_payload": ["bytes", ""], "payload": ["bytes", "00afff"]}
+    physical, _ = reopened._read()
+    restored = metadata.snapshot(physical, target, subject)
+    assert {
+        field.name: field.default
+        for concept in restored.graph
+        for field in concept.properties
+        if field.name in defaults
+    } == defaults
 
 
 def test_bulk_migration_attaches_once_after_all_selected_records_pass():

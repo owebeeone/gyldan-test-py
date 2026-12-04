@@ -449,8 +449,8 @@ candidate instances in the specified order, resolving definitions and selector
 shape once where independent of the candidate. Evaluate `all`, `any` and
 negation recursively; empty all is true and empty any is false. A leaf selects
 the single slot, one tagged key, or each live keyed entry. Existence distinguishes
-present null from absence. Equality/membership/range use raw stored values, not
-defaults. Missing selected values do not satisfy a leaf.
+present null from absence. Equality, membership, range and substring predicates
+use raw stored values. Missing selected values do not satisfy a leaf.
 
 The object facade owns lazy query construction and validation against its
 generated class (PY-27, PY-37 and PY-38). This backend is called only when an
@@ -462,12 +462,13 @@ Both paths return the same complete metadata contract before exposing each
 result. The reference evaluates the full AST; no object-facade filtering is
 needed or allowed by PYC-42/PY-41.
 
-The condition tree lowers the fluent operators without changing their meaning:
-`contains(value)` uses any-entry equality; `has_key(key)` uses entry existence;
-one-entry terms use the tagged-key selector; missing is negated existence;
-and the coordinated proposed `!=` is negated equality, including an absent
-slot. Ordered comparisons lower to inclusive/exclusive range bounds, while
-reference ranges are invalid. Test nested `&`, `|` and `~`, missing values,
+The condition tree uses substring matching for `contains(value)` on scalar text,
+scalar bytes and a selected text or bytes entry. An empty substring matches each
+present value of the same kind. Whole-collection containment uses any-entry
+equality, and `has_key(key)` uses entry existence. One-entry terms use the tagged-key
+selector. Missing is negated existence, and `!=` is negated equality, including an
+absent slot. Ordered comparisons lower to inclusive or exclusive range bounds.
+Reference ranges are invalid. Test nested `&`, `|` and `~`, missing values,
 typed-key collisions and foreign-class/view rejection through the object-layer
 suite. Backend validation still rejects malformed direct AST calls, but early
 class/view checks remain the facade's responsibility.
@@ -483,6 +484,10 @@ read, commit or history lookup. Core-py's type/content equality and hashing
 fixtures govern value identity; query equality still treats every NaN as
 unequal. Do not use ordinary Python equality as a substitute for tagged stored
 value identity or for the cross-numeric query rules.
+
+Bytes use unsigned lexicographic comparison for range bounds and ordering,
+including when compared as elements of ordered lists. Present empty bytes take
+their usual lexicographic position. Missing values follow the term's missing policy.
 
 ## History, administration and merge
 
